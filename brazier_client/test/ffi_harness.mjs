@@ -2800,6 +2800,7 @@ function ownedView(model) {
       `<input type="checkbox" name="on"${on}>` +
       `<select name="pick"><option value="a"${pick("a")}>a</option><option value="b"${pick("b")}>b</option></select>` +
       `<textarea name="t"></textarea>` +
+      (model.note === undefined ? "" : `<textarea name="note" value="${model.note}"></textarea>`) +
       `</form>` +
       (model.later === true ? `<details class="later"><summary>More</summary></details>` : ""),
     handlers: [],
@@ -2871,6 +2872,24 @@ scenario("ignored attributes are set when the element is inserted and never chan
   sync(s, 3, { n: 3, open: true });
   sync(s, 4, { n: 4, open: false });
   assert.ok(!el("details").hasAttribute("open"), "without the ignore, the view's markup applies again");
+});
+
+scenario("a textarea's rendered value shows when the client takes over the page and when a render inserts it", async () => {
+  await loadRuntime({ view: ownedView, ssr: ownedView({ n: 0, note: "from the server" }).html });
+  const s = sockets[0];
+  s.open();
+  // The parser gives a textarea its text and ignores a value attribute:
+  // the client writes it when it boots on the server's markup.
+  assert.equal(el('[name="note"]').value, "from the server", "written when the client takes over");
+  sync(s, 0, { n: 0, note: "from the server" });
+  assert.equal(el('[name="note"]').value, "from the server");
+  sync(s, 1, { n: 1 });
+  assert.equal(root.querySelector('[name="note"]'), null);
+  sync(s, 2, { n: 2, note: "again" });
+  assert.equal(el('[name="note"]').value, "again", "written when a render inserts it");
+  el('[name="note"]').value = "typed";
+  sync(s, 3, { n: 3, note: "again" });
+  assert.equal(el('[name="note"]').value, "typed", "then the user's while the view renders the same");
 });
 
 scenario("a form field keeps what the user changed until the view renders another value, focused or not", async () => {

@@ -2606,7 +2606,20 @@ function recordRendered(node) {
 
 function recordElement(el) {
   renderedAttrs.set(el, cloneOf(el, false));
-  if (isFormControlTag(tagNameOf(el))) renderedForm.set(el, formMarkupState(el));
+  const tag = tagNameOf(el);
+  if (!isFormControlTag(tag)) return;
+  renderedForm.set(el, formMarkupState(el));
+  // A textarea's `value` attribute (attribute.value) means nothing to HTML:
+  // the parser gives the element its text and no more. So the value is
+  // written here, where the element enters the page or the client takes
+  // over the server's render, unless the user has typed in it already.
+  if (tag === "TEXTAREA" && hasAttr(el, "value") && el.value === el.textContent) {
+    const value = getAttr(el, "value");
+    if (el.value !== value) {
+      el.value = value;
+      if (devMode) trace("morph.textarea_value_written", { name: getAttr(el, "name") || "" });
+    }
+  }
 }
 
 function isFormControlTag(tag) {
