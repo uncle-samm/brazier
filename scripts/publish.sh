@@ -16,7 +16,10 @@
 #   - (real publish only) neither HEXPM_API_KEY nor .hex_api_key holds a key;
 #   - (--release-tag only) the tag is not v<gleam.toml version>, or HEAD is
 #     not the commit it names.
-# and fails after `gleam publish` when Hex does not serve the release.
+# and fails after `gleam publish` when Hex does not serve the release. When
+# Hex staged it instead (a key's publish waits for an owner's 2FA approval on
+# hex.pm), it says so, waits up to 30 minutes for the approval, and fails
+# with the staged release's expiry if none comes (release_require_on_hex).
 #
 # --dry-run runs every check and builds the tarball, then stops. It never
 # contacts Hex. `gleam publish` has no dry-run flag of its own, so the dry run

@@ -19,19 +19,25 @@ below it were written before the rename and keep the old names.
 without contacting Hex.
 `make release` runs the dry run, pushes main, tags `vX.Y.Z` and creates the
 GitHub release; publishing the release runs `.github/workflows/publish.yml`,
-which publishes to Hex after the `hex` environment is approved.
+which publishes to Hex after the `hex` environment is approved. Hex then
+holds the release until an owner approves it with 2FA under Staged releases
+on the hex.pm dashboard.
 
 ## [Unreleased]
 
-### Changed
+### Fixed
 
-- Stream entries over `stream_frame_max_bytes` in one update are split
-  across frames instead of refused: the first array rides the update's
-  frame and the rest follow at once on empty patches. An app no longer
-  cuts its items or its pages of items to fit 1 MB; each item is still at
-  most `stream_item_max_bytes`. Only a key or an item that does not fit a
-  frame with its entry's header refuses the update (`frame_too_large`).
-  No wire change.
+- `scripts/publish.sh` says when Hex holds a release for approval instead
+  of only failing with "Hex does not serve brazier X". Hex stages a release
+  published with a key when the package has staged publishing on (or
+  during Hex's emergency publishing mode), and `gleam publish` still prints
+  "Published". When the release is not served after a minute, the script
+  reads the package's audit log; a `release.stage` entry for the version
+  from this publish prints a GitHub Actions warning naming what to do
+  (approve it with 2FA under Staged releases on the hex.pm dashboard) and
+  when it expires, then waits up to 30 minutes for the approval.
+- This file listed the stream split (under 0.2.0, Changed) as unreleased,
+  but 0.2.0 has it.
 
 ## [0.2.0] - 2026-12-01
 
@@ -103,6 +109,16 @@ which publishes to Hex after the `hex` environment is approved.
   including an iPhone or iPad outside a Home Screen web app.
   `web_push.routes` serves both scripts for `brazier.api_routes`. See
   `docs/WEB_PUSH.md`.
+
+### Changed
+
+- Stream entries over `stream_frame_max_bytes` in one update are split
+  across frames instead of refused: the first array rides the update's
+  frame and the rest follow at once on empty patches. An app no longer
+  cuts its items or its pages of items to fit 1 MB; each item is still at
+  most `stream_item_max_bytes`. Only a key or an item that does not fit a
+  frame with its entry's header refuses the update (`frame_too_large`).
+  No wire change.
 
 ### Fixed
 

@@ -1020,7 +1020,7 @@
 - [x] Tests: `test/brazier/web_push_test.gleam` (17)
 - [x] Docs: `docs/WEB_PUSH.md` (samples compiled), ARCHITECTURE, CHANGELOG
 - [ ] A browser check of the device script in an example app (CDP), after Modorra's browser check of it (apps/ui/test/browser/check.mjs, with a stand-in push service)
-- [ ] Release it on Hex, so Modorra pins a version instead of the commit
+- [x] Release it on Hex, so Modorra pins a version instead of the commit (0.2.0)
 
 ### Milestone 120: What Modorra's UI found 🚧
 > From the second review of Brazier as Modorra's UI (Modorra's
@@ -1042,7 +1042,8 @@
 - [x] The rows bench's median morph has a budget (`ROWS_MORPH_BUDGET_US`, 40 ms).
 - [x] `docs/COMPONENTS.md`: splitting a large app by page, three compiled samples.
 - [x] Version 0.2.0 (the morph's change is breaking under 0.x).
-- [ ] Release 0.2.0 on Hex, after the merge.
+- [x] Release 0.2.0 on Hex, after the merge. Both Publish runs went red although the upload worked: Hex stages a release published with a key (staged publishing, Hex blog 2026-11-06; the package's audit log shows `release.stage`, expiring after seven days), and `gleam publish` printed "Published". Sam approved it on hex.pm and Hex serves 0.2.0; Modorra pins `>= 0.2.0 and < 0.3.0`.
+- [x] `release_require_on_hex` (scripts/release_lib.sh) names a staged release: after the minute of 404s it reads `/api/packages/NAME/audit-logs`, and a `release.stage` entry for the version whose expiry is seven days from now (within 30 minutes) prints a `::warning::` with what to do and the expiry, then waits up to 30 minutes for the approval before refusing. No such entry refuses as before. Checked against a local fake of the two endpoints: served at once, staged then approved, staged and never approved, an older staged entry, no entry, a non-404 answer.
 - [x] Stream entries over `stream_frame_max_bytes` in one update are split across frames instead of refused (`stream_window.split_frames`), so an app does not cut its own entries to fit. No wire change: the first array rides the update's frame and the rest follow on empty patches at the current revision, which the client takes as acks and applies its entries from (STREAMS.md 6.2). A delta is cut only at a frame's end, deletes before inserts and inserts in ascending `at`, so each part is a valid entry; `reset` is on the first part only. A part that cannot be cut (a header with one key or item) over the bound still refuses the update (`frame_too_large`). Property test: the parts at 140, 220 and 400 bytes, applied in order by the reference client, give the same items as the whole. The first join's refusal over the bound is still there but not reachable from a test any more: its parts are the same as the updates' that were accepted, but for `at` digits.
 
 ### Earlier milestones (1–116)
