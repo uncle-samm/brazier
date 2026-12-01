@@ -319,16 +319,27 @@ pub fn on_notification(
 }
 
 /// Extra HTML for the page's `<head>` (stylesheets, meta tags, fonts).
+/// Each call adds its HTML after what earlier calls gave, so a library's
+/// head (such as `brazier/web_push.head_html()`) and the app's own both
+/// stay.
 pub fn head_html(
   app: App(state, model, local, msg),
   html: String,
 ) -> App(state, model, local, msg) {
-  App(..app, head_html: Some(html))
+  case app.head_html {
+    None -> App(..app, head_html: Some(html))
+    Some(earlier) -> App(..app, head_html: Some(earlier <> html))
+  }
 }
 
 /// Register an API route handler. It runs before page rendering and static
 /// files on every HTTP request: `Some(response)` answers the request, `None`
 /// falls through.
+///
+/// Each call adds a handler after the ones earlier calls gave: a request
+/// goes to them in that order, and the first `Some` answers it. So an app's
+/// routes and a library's (such as `brazier/web_push.routes`) can each be
+/// added with their own call.
 ///
 /// Prefer `brazier/api.routes` with `api.get`, `api.post` and the response
 /// helpers for ordinary JSON/text endpoints.
@@ -336,7 +347,26 @@ pub fn api_routes(
   app: App(state, model, local, msg),
   handler: fn(api.Request) -> Option(api.Response),
 ) -> App(state, model, local, msg) {
-  App(..app, api_handler: Some(handler))
+  case app.api_handler {
+    None -> App(..app, api_handler: Some(handler))
+    Some(earlier) ->
+      App(..app, api_handler: Some(first_answer(earlier, handler)))
+  }
+}
+
+/// A handler that asks `earlier` first and `later` only when `earlier`
+/// answers `None`.
+@internal
+pub fn first_answer(
+  earlier: fn(request) -> Option(response),
+  later: fn(request) -> Option(response),
+) -> fn(request) -> Option(response) {
+  fn(request) {
+    case earlier(request) {
+      Some(response) -> Some(response)
+      None -> later(request)
+    }
+  }
 }
 
 /// Authenticate WebSocket connections. Runs before the upgrade; `Error`

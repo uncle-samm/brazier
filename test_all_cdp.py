@@ -1471,6 +1471,23 @@ if start_example("dashboard"):
     expect(lambda: dashboard_tick() > tick1 + 1, f"Server-push: tick keeps rising past {tick1 + 1}")
     check("MB" in str(text()), "Memory has MB value")
     check("svg" in str(html()), "SVG elements present")
+    # What the browser and scripts own survives the renders the ticks cause:
+    # an opened <details>, a typed value the view never gave, an attribute
+    # a script set.
+    label = "Dashboard browser state"
+    click('[data-testid="dash-about"] > summary')
+    check(evl('document.querySelector("[data-testid=dash-about]").open') is True, f"{label}: the details opens")
+    evl('(function(){ var n = document.querySelector("[data-testid=dash-note]"); n.focus(); n.value = "kept note"; n.blur(); return n.value; })()')
+    evl('document.getElementById("tick").setAttribute("aria-live", "polite")')
+    tick_opened = dashboard_tick()
+    expect(lambda: dashboard_tick() >= tick_opened + 2, f"{label}: two more ticks render after tick {tick_opened}")
+    check(evl('document.querySelector("[data-testid=dash-about]").open') is True, f"{label}: the details is still open after the renders")
+    check(evl('document.querySelector("[data-testid=dash-note]").value') == "kept note", f"{label}: the note keeps its text")
+    check(evl('document.getElementById("tick").getAttribute("aria-live")') == "polite", f"{label}: a script's attribute stays")
+    click('[data-testid="dash-about"] > summary')
+    tick_shut = dashboard_tick()
+    expect(lambda: dashboard_tick() >= tick_shut + 1, f"{label}: another tick renders")
+    check(evl('document.querySelector("[data-testid=dash-about]").open') is False, f"{label}: shut by the user, it stays shut")
     check(errors() == "0", f"Zero errors ({error_list()})")
 stop_server(); print()
 
@@ -2695,11 +2712,20 @@ stop_server(); print()
 # They are reported as the bench suite reports them (measure.gleam's
 # percentiles_by_round: the timed samples cut into 5 rounds, the median over
 # rounds of each round's median and nearest-rank p99), in µs, and written
-# in the bench report format to build/bench/cdp_morph_<viewport>.json. They
-# are not gated: there is no baseline for them yet. performance.now() in a
+# in the bench report format to build/bench/cdp_morph_<viewport>.json. The
+# morph's median has a fixed budget (ROWS_MORPH_BUDGET_US); there is no
+# per-machine baseline for them yet. performance.now() in a
 # page that is not cross-origin isolated is coarsened to 100 µs, which is
 # small next to these timings.
 ROWS_COUNT = 1000
+# The budget the median morph of a relabel must stay under, in µs: a gate
+# against a morph that grows much slower, not a benchmark. Measured
+# 2026-12-01 in headless Chromium 1243 on a cloud container's x86 CPU:
+# 10.9 ms before the morph kept what the view never rendered, 11.7 to 13.1
+# ms after. A page of 1000 rows of two elements each is larger than the
+# pages apps such as Modorra render (a thread of about 1700 elements in
+# all). Three times the measured median leaves room for a slower CI runner.
+ROWS_MORPH_BUDGET_US = 40_000
 ROWS_WARMUP = 10
 ROWS_TIMED = 100
 ROWS_BENCH_ROUNDS = 5
@@ -2863,6 +2889,8 @@ if start_example("rows"):
             metrics.append((name + ".median", median))
             metrics.append((name + ".p99", p99))
             print(f"  {name}: median {median:.0f} us, p99 {p99:.0f} us ({VIEWPORT}, {ROWS_TIMED} updates after {ROWS_WARMUP} warm-up)")
+            if name == "browser.morph.rows_1000":
+                check(median < ROWS_MORPH_BUDGET_US, f"{label}: the median morph of {ROWS_COUNT} rows ({median:.0f} us) is under its budget of {ROWS_MORPH_BUDGET_US} us")
         write_rows_bench_report(metrics)
     check(rows_label(10) == f"label 10 round {1 + ROWS_WARMUP + ROWS_TIMED}", f"{label}: the last round's labels are on the page ({rows_label(10)})")
     check(count_js('window.__cdpRows.filter(function(li){ return !li.isConnected; }).length') == 0, f"{label}: every row kept its node through every round")

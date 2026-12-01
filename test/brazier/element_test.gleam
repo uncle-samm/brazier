@@ -182,6 +182,51 @@ pub fn ignore_updates_hook_and_watch_render_test() {
     element.to_string(node)
 }
 
+pub fn ignore_attributes_renders_lowercased_names_test() {
+  let node =
+    html.details(
+      [
+        attribute.boolean("open", True),
+        attribute.ignore_attributes(["open", "Aria-Expanded"]),
+      ],
+      [],
+    )
+  let assert "<details open=\"\" data-brazier-ignore-attributes=\"open aria-expanded\"></details>" =
+    element.to_string(node)
+}
+
+pub fn ignore_attributes_refuses_names_the_morph_must_keep_test() {
+  list.each(
+    ["data-brazier-key", "data-brazier-hook", "onclick", "srcdoc", "a b", ""],
+    fn(name) {
+      let assert True =
+        crashes_with(
+          fn() { attribute.ignore_attributes(["open", name]) },
+          "ignore_attributes",
+        )
+        as { "ignore_attributes([" <> name <> "]) must crash" }
+    },
+  )
+}
+
+pub fn on_toggle_decodes_the_details_open_state_test() {
+  let node = html.details([event.on_toggle(fn(open) { open })], [])
+  let #(html_string, handlers) = render.render(element.to_node(node))
+  let assert "<details data-brazier-on-toggle=\"0\"></details>" = html_string
+  let assert Ok(handler) = render.lookup(handlers, "toggle", "0")
+  let payload = fn(open) {
+    dynamic.properties([
+      #(
+        dynamic.string("target"),
+        dynamic.properties([#(dynamic.string("open"), dynamic.bool(open))]),
+      ),
+    ])
+  }
+  let assert Ok(True) = render.run(handler, payload(True))
+  let assert Ok(False) = render.run(handler, payload(False))
+  let assert Error(_) = render.run(handler, dynamic.properties([]))
+}
+
 // --- none / raw html ---
 
 pub fn none_renders_empty_string_test() {

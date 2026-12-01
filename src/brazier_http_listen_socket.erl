@@ -35,16 +35,32 @@
 %% its port.
 -behaviour(gen_server).
 
--export([start_link/3]).
+-export([start_link/4]).
+%% The listen address, for brazier/transport/server: `any` or an inet
+%% address tuple.
+-export([any_address/0, parse_address/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 %% {ok, Pid} | {error, {listen_failed, Port, Posix}} when the port cannot be
 %% bound: brazier_http_listener_sup names Posix in the start error.
-start_link(ConnsName, Backlog, SendTimeoutMs) ->
-    gen_server:start_link(?MODULE, {ConnsName, Backlog, SendTimeoutMs}, []).
+start_link(ConnsName, Address, Backlog, SendTimeoutMs) ->
+    gen_server:start_link(?MODULE, {ConnsName, Address, Backlog, SendTimeoutMs}, []).
 
-init({ConnsName, Backlog, SendTimeoutMs}) ->
+any_address() -> any.
+
+%% {ok, Address} | {error, nil}: a dotted IPv4 or an IPv6 address, never a
+%% host name, so binding cannot depend on DNS.
+parse_address(Text) when is_binary(Text) ->
+    case inet:parse_strict_address(binary_to_list(Text)) of
+        {ok, Address} -> {ok, Address};
+        {error, einval} -> {error, nil}
+    end.
+
+init({ConnsName, Address, Backlog, SendTimeoutMs}) ->
     true = brazier_http_conns:is_name(ConnsName),
+    %% INVARIANT: brazier/transport/server parsed the address with
+    %% parse_address/1, or it is `any`.
+    true = Address =:= any orelse is_tuple(Address),
     true = is_integer(Backlog) andalso Backlog > 0,
     true = is_integer(SendTimeoutMs) andalso SendTimeoutMs > 0,
     %% Trap exits so a shutdown from the supervisor runs terminate/2, and so
@@ -60,13 +76,14 @@ init({ConnsName, Backlog, SendTimeoutMs}) ->
         {nodelay, true},
         {send_timeout, SendTimeoutMs},
         {send_timeout_close, true}
-    ],
+    ] ++ address_options(Address),
     case gen_tcp:listen(Port, Opts) of
         {ok, Socket} ->
             case inet:port(Socket) of
                 {ok, BoundPort} ->
                     ok = brazier_http_conns:set_listen_socket(ConnsName, Socket, BoundPort),
-                    brazier_log_ffi:info(<<"brazier.http_listen_socket">>, "listening on port ~p", [BoundPort]),
+                    brazier_log_ffi:info(<<"brazier.http_listen_socket">>, "listening on port ~p (address ~p)",
+                                        [BoundPort, Address]),
                     {ok, #{socket => Socket, port => BoundPort}};
                 {error, Reason} ->
                     brazier_log_ffi:error(<<"brazier.http_listen_socket">>, "could not read bound port: ~p",
@@ -79,6 +96,12 @@ init({ConnsName, Backlog, SendTimeoutMs}) ->
                                  [Port, Reason]),
             {stop, {listen_failed, Port, Reason}}
     end.
+
+%% `any` keeps gen_tcp's default (every IPv4 interface). An IPv6 address
+%% needs inet6 as well as the address.
+address_options(any) -> [];
+address_options(Address) when tuple_size(Address) =:= 4 -> [{ip, Address}];
+address_options(Address) when tuple_size(Address) =:= 8 -> [inet6, {ip, Address}].
 
 handle_call(Other, From, State) ->
     brazier_log_ffi:error(<<"brazier.http_listen_socket">>, "unexpected call ~p from ~p", [Other, From]),

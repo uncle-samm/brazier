@@ -251,13 +251,43 @@ function ensureBrazierDebug() {
 
 function ensureHookRegistry() {
   window.brazierClient = window.brazierClient || {};
-  window.brazierClient.registerHook = (name, hook) => {
-    hookRegistry.set(name, hook);
-    // Elements already on the page may name this hook: the next sync scans
-    // the whole root, not only what its morph touched.
-    hooksNeedFullScan = true;
-    trace("hook.register", { name });
-  };
+  window.brazierClient.registerHook = registerHook;
+  // Hooks a script registered before the client booted, in any order with
+  // the bundle: `(window.brazierHooks = window.brazierHooks || []).push([name,
+  // hook])`. Each is registered now, and a push after boot registers at
+  // once, so a hook script need not know whether it ran first.
+  const queued = window.brazierHooks === undefined ? [] : window.brazierHooks;
+  if (!Array.isArray(queued)) {
+    throw new Error("[brazier] window.brazierHooks must be an array of [name, hook] pairs, got " + typeof queued);
+  }
+  for (const entry of queued) registerQueuedHook(entry);
+  window.brazierHooks = { push: (...entries) => { for (const entry of entries) registerQueuedHook(entry); return 0; } };
+}
+
+function registerQueuedHook(entry) {
+  if (!Array.isArray(entry) || entry.length !== 2) {
+    throw new Error("[brazier] window.brazierHooks takes [name, hook] pairs, got " + JSON.stringify(entry));
+  }
+  registerHook(entry[0], entry[1]);
+}
+
+function registerHook(name, hook) {
+  if (typeof name !== "string" || name === "") {
+    throw new Error("[brazier] registerHook needs a hook name, got " + JSON.stringify(name));
+  }
+  if (hook === null || typeof hook !== "object") {
+    throw new Error("[brazier] registerHook(" + JSON.stringify(name) + "): the hook must be an object of mount, update and unmount");
+  }
+  for (const callback of ["mount", "update", "unmount"]) {
+    if (hook[callback] !== undefined && typeof hook[callback] !== "function") {
+      throw new Error("[brazier] registerHook(" + JSON.stringify(name) + "): " + callback + " must be a function");
+    }
+  }
+  hookRegistry.set(name, hook);
+  // Elements already on the page may name this hook: the next sync scans
+  // the whole root, not only what its morph touched.
+  hooksNeedFullScan = true;
+  trace("hook.register", { name });
 }
 
 // === Startup ===
@@ -312,6 +342,7 @@ function boot() {
     return;
   }
   mark("boot");
+  bindDomReads();
   ensureBrazierDebug();
   ensureHookRegistry();
   setAppRoot(root);
@@ -341,11 +372,15 @@ function setAppRoot(root) {
   const previousRoot = appRoot;
   appRoot = root;
   devMode = root.getAttribute("data-brazier-dev") === "true";
+  if (previousRoot === root) return;
+  // What the server rendered is what the view rendered, before anyone
+  // could change it: the first morph then leaves alone what the browser or
+  // a script changed since (a <details> opened before the client booted).
+  recordRendered(root);
   if (!previousRoot) {
     if (devMode) trace("root.init", { root: describeNode(root) });
     return;
   }
-  if (previousRoot === root) return;
   if (devMode) trace("root.replace", { from: describeNode(previousRoot), to: describeNode(root) });
   unmountSubtree(previousRoot);
 }
@@ -446,13 +481,13 @@ function listenFor(names) {
 function handlerTargets(name, target, bubbles) {
   const attr = "data-brazier-on-" + name;
   const found = [];
-  let node = target && target.nodeType !== 1 ? target.parentNode : target;
+  let node = target && nodeTypeOf(target) !== 1 ? parentNodeOf(target) : target;
   while (node && node !== appRoot) {
-    if (node.nodeType === 1 && node.hasAttribute(attr)) {
-      found.push(handlerTarget(node, node.getAttribute(attr)));
+    if (nodeTypeOf(node) === 1 && hasAttr(node, attr)) {
+      found.push(handlerTarget(node, getAttr(node, attr)));
     }
     if (!bubbles) break;
-    node = node.parentNode;
+    node = parentNodeOf(node);
   }
   return found;
 }
@@ -2215,6 +2250,65 @@ function setupNavigation() {
   });
 }
 
+// === DOM reads that a form's controls cannot shadow ===
+//
+// A form exposes each of its controls as a property of itself, named by
+// the control's name or id, ahead of the form's own properties and methods
+// (HTMLFormElement is [LegacyOverrideBuiltIns]): on a form holding
+// <input name="attributes">, `form.attributes` is that input. The morph
+// and the event dispatch read every element through the getters and
+// methods of Element.prototype and Node.prototype instead, which no
+// control shadows. Bound once at boot, when the DOM's classes exist.
+let nodeTypeGet, tagNameGet, attributesGet, firstChildGet, nextSiblingGet, parentNodeGet;
+let getAttributeFn, hasAttributeFn, setAttributeFn, removeAttributeFn;
+let insertBeforeFn, removeChildFn, cloneNodeFn, querySelectorAllFn;
+
+function bindDomReads() {
+  const getter = (name) => {
+    for (let proto = Element.prototype; proto; proto = Object.getPrototypeOf(proto)) {
+      const d = Object.getOwnPropertyDescriptor(proto, name);
+      if (d === undefined) continue;
+      if (typeof d.get !== "function") throw new Error("[brazier] invariant violated: Element's " + name + " is not a getter");
+      return d.get;
+    }
+    throw new Error("[brazier] invariant violated: Element has no " + name);
+  };
+  const method = (name) => {
+    const fn = Element.prototype[name];
+    if (typeof fn !== "function") throw new Error("[brazier] invariant violated: Element has no method " + name);
+    return fn;
+  };
+  nodeTypeGet = getter("nodeType");
+  tagNameGet = getter("tagName");
+  attributesGet = getter("attributes");
+  firstChildGet = getter("firstChild");
+  nextSiblingGet = getter("nextSibling");
+  parentNodeGet = getter("parentNode");
+  getAttributeFn = method("getAttribute");
+  hasAttributeFn = method("hasAttribute");
+  setAttributeFn = method("setAttribute");
+  removeAttributeFn = method("removeAttribute");
+  insertBeforeFn = method("insertBefore");
+  removeChildFn = method("removeChild");
+  cloneNodeFn = method("cloneNode");
+  querySelectorAllFn = method("querySelectorAll");
+}
+
+const nodeTypeOf = (node) => nodeTypeGet.call(node);
+const tagNameOf = (el) => tagNameGet.call(el);
+const attributesOf = (el) => attributesGet.call(el);
+const firstChildOf = (node) => firstChildGet.call(node);
+const nextSiblingOf = (node) => nextSiblingGet.call(node);
+const parentNodeOf = (node) => parentNodeGet.call(node);
+const getAttr = (el, name) => getAttributeFn.call(el, name);
+const hasAttr = (el, name) => hasAttributeFn.call(el, name);
+const setAttr = (el, name, value) => setAttributeFn.call(el, name, value);
+const removeAttr = (el, name) => removeAttributeFn.call(el, name);
+const insertChild = (parent, node, ref) => insertBeforeFn.call(parent, node, ref);
+const removeChildNode = (parent, node) => removeChildFn.call(parent, node);
+const cloneOf = (node, deep) => cloneNodeFn.call(node, deep);
+const queryAll = (node, selector) => querySelectorAllFn.call(node, selector);
+
 // === DOM morphing ===
 
 function morphInnerHTML(container, html) {
@@ -2294,9 +2388,9 @@ function parseFragment(html) {
 let autofocusQueue = [];
 
 function queueAutofocus(node) {
-  if (node.nodeType !== 1) return;
-  if (node.hasAttribute("autofocus")) autofocusQueue.push(node);
-  for (const el of node.querySelectorAll("[autofocus]")) autofocusQueue.push(el);
+  if (nodeTypeOf(node) !== 1) return;
+  if (hasAttr(node, "autofocus")) autofocusQueue.push(node);
+  for (const el of queryAll(node, "[autofocus]")) autofocusQueue.push(el);
 }
 
 // The last element to gain `autofocus` wins, as when several are focused in
@@ -2370,15 +2464,15 @@ function morphChildren(op, np) {
   };
   const remove = (node) => {
     unmountSubtree(node);
-    op.removeChild(node);
+    removeChildNode(op, node);
     if (devMode) trace("morph.remove", { key: nodeKey(node) });
   };
-  let oc = op.firstChild, nc = np.firstChild;
+  let oc = firstChildOf(op), nc = firstChildOf(np);
   while (nc) {
     // An old keyed element at the cursor that nothing reserves goes now, so
     // it does not use up an unkeyed child's lookahead.
     while (oc && nodeKey(oc) !== null && !isReserved(oc)) {
-      const nx = oc.nextSibling;
+      const nx = nextSiblingOf(oc);
       remove(oc);
       oc = nx;
     }
@@ -2387,17 +2481,17 @@ function morphChildren(op, np) {
       const m = reserved.get(key);
       if (m) {
         reserved.delete(key);
-        if (m === oc) oc = oc.nextSibling;
+        if (m === oc) oc = nextSiblingOf(oc);
         else {
-          op.insertBefore(m, oc);
+          insertChild(op, m, oc);
           if (devMode) trace("morph.move", { key });
         }
         morphNode(m, nc);
       } else {
-        inserted(op.insertBefore(nc.cloneNode(true), oc));
+        inserted(insertChild(op, cloneOf(nc, true), oc));
         if (devMode) trace("morph.insert", { key });
       }
-      nc = nc.nextSibling;
+      nc = nextSiblingOf(nc);
       continue;
     }
     // An unkeyed child, or a later duplicate of a key (always a new
@@ -2405,7 +2499,7 @@ function morphChildren(op, np) {
     // passing over reserved elements, which wait for their key.
     let m = null;
     if (key === null) {
-      for (let c = oc, k = UNKEYED_LOOKAHEAD; c && k > 0; c = c.nextSibling) {
+      for (let c = oc, k = UNKEYED_LOOKAHEAD; c && k > 0; c = nextSiblingOf(c)) {
         if (isReserved(c)) continue;
         if (sameNode(c, nc)) { m = c; break; }
         k--;
@@ -2415,24 +2509,24 @@ function morphChildren(op, np) {
       // What lies between the cursor and the match is not in the markup,
       // except reserved elements: they stay until their key moves them.
       while (oc !== m) {
-        const nx = oc.nextSibling;
+        const nx = nextSiblingOf(oc);
         if (!isReserved(oc)) remove(oc);
         oc = nx;
       }
       morphNode(m, nc);
-      oc = m.nextSibling;
+      oc = nextSiblingOf(m);
     } else {
-      inserted(op.insertBefore(nc.cloneNode(true), oc));
+      inserted(insertChild(op, cloneOf(nc, true), oc));
       if (devMode) trace("morph.insert", { key });
     }
-    nc = nc.nextSibling;
+    nc = nextSiblingOf(nc);
   }
   // Every reserved element was moved into place when its key came up.
   if (reserved && reserved.size !== 0) {
     throw new Error("[brazier] invariant violated: the morph left " + reserved.size + " keyed element(s) unplaced: " + [...reserved.keys()].join(", "));
   }
   while (oc) {
-    const nx = oc.nextSibling;
+    const nx = nextSiblingOf(oc);
     remove(oc);
     oc = nx;
   }
@@ -2444,7 +2538,7 @@ function morphChildren(op, np) {
 // is logged, and each later child with it is rendered as a new element.
 function newChildKeys(np) {
   let keys = null;
-  for (let c = np.firstChild; c; c = c.nextSibling) {
+  for (let c = firstChildOf(np); c; c = nextSiblingOf(c)) {
     const key = nodeKey(c);
     if (key === null) continue;
     if (keys === null) keys = new Map();
@@ -2461,36 +2555,107 @@ function newChildKeys(np) {
 // with each key of `newKeys` and the same tag as that new child.
 function reservedOldChildren(op, newKeys) {
   const reserved = new Map();
-  for (let c = op.firstChild; c; c = c.nextSibling) {
+  for (let c = firstChildOf(op); c; c = nextSiblingOf(c)) {
     const key = nodeKey(c);
     if (key === null || reserved.has(key)) continue;
     const target = newKeys.get(key);
-    if (target && target.tagName === c.tagName) reserved.set(key, c);
+    if (target && tagNameOf(target) === tagNameOf(c)) reserved.set(key, c);
   }
   return reserved;
 }
 
-// A subtree the morph inserted: its autofocus and hook elements are new.
+// A subtree the morph inserted: its autofocus and hook elements are new,
+// and every element in it is as the view rendered it.
 function inserted(node) {
   queueAutofocus(node);
-  if (node.nodeType === 1) hookTouched.push({ node, subtree: true });
+  if (nodeTypeOf(node) !== 1) return;
+  hookTouched.push({ node, subtree: true });
+  recordRendered(node);
+}
+
+// === What the view rendered ===
+//
+// The morph changes what the view changed and leaves alone what it never
+// rendered, as Lustre's and React's reconcilers do by diffing the previous
+// render against the next, never the DOM. Brazier morphs the real DOM, so
+// it remembers, for each element, what the view last rendered on it:
+//
+// - renderedAttrs: the markup element whose attributes the element last
+//   took (an element of an old fragment, never changed, or a shallow copy
+//   made when the element was inserted). An attribute the element has and
+//   that markup did not is the browser's or a script's (`open` on a
+//   <details> the user opened, `aria-current` set by a script) and stays.
+//   An attribute the view rendered is set to its rendered value on every
+//   render, so drift from the markup is still undone.
+// - renderedForm: the value (or checked state, or selected options) of a
+//   form control's markup when the morph last applied it. A control's value
+//   is written only when the view renders a different one, so a field the
+//   view never gives a value keeps what was typed in it, focused or not
+//   (Lustre's rule). A view that wants a field back to a value it already
+//   rendered gives the form a new key.
+//
+// An element with no record was put in the page by other code: the morph
+// makes it match the markup, as before records existed, and records it.
+const renderedAttrs = new WeakMap();
+const renderedForm = new WeakMap();
+
+function recordRendered(node) {
+  recordElement(node);
+  for (const el of queryAll(node, "*")) recordElement(el);
+}
+
+function recordElement(el) {
+  renderedAttrs.set(el, cloneOf(el, false));
+  if (isFormControlTag(tagNameOf(el))) renderedForm.set(el, formMarkupState(el));
+}
+
+function isFormControlTag(tag) {
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+// A form control's value as its markup gives it: the `value` attribute,
+// `checked`, a textarea's text, or which options are `selected`. Read from
+// attributes only, never from properties, so it is the same for a markup
+// element and for a live element whose user changed its value.
+function formMarkupState(el) {
+  if (tagNameOf(el) === "INPUT") {
+    const type = (getAttr(el, "type") || "").toLowerCase();
+    if (type === "checkbox" || type === "radio") return hasAttr(el, "checked") ? "checked" : "unchecked";
+    return "value:" + (getAttr(el, "value") ?? "");
+  }
+  if (tagNameOf(el) === "TEXTAREA") return "value:" + (hasAttr(el, "value") ? getAttr(el, "value") : el.textContent);
+  let selected = "selected:";
+  for (const option of queryAll(el, "option")) selected += hasAttr(option, "selected") ? "1" : "0";
+  return selected;
+}
+
+// The attribute names in `data-brazier-ignore-attributes` (attribute.
+// ignore_attributes): the morph never sets or removes them on an element
+// that stays, so the browser or a script owns them after the element is
+// inserted. LiveView's JS.ignore_attributes.
+function ignoredAttributes(n) {
+  const names = getAttr(n, "data-brazier-ignore-attributes");
+  if (!names) return null;
+  return new Set(names.split(" "));
 }
 
 function morphNode(o, n) {
-  if (o.nodeType === 3) { if (o.textContent !== n.textContent) o.textContent = n.textContent; return; }
-  if (o.nodeType !== 1) return;
+  if (nodeTypeOf(o) === 3) { if (o.textContent !== n.textContent) o.textContent = n.textContent; return; }
+  if (nodeTypeOf(o) !== 1) return;
   // A hook element that stays but loses its hook, or names another one,
   // unmounts the old hook now; a new name mounts when hooks sync. This is
   // LiveView's View.performPatch (beforeUpdated: a removed or changed
   // phx-hook destroys the hook, and a changed one is added after the patch).
   const mounted = mountedHooks.get(o);
-  if (mounted && mounted.hookName !== n.getAttribute("data-brazier-hook")) {
+  if (mounted && mounted.hookName !== getAttr(n, "data-brazier-hook")) {
     if (devMode) trace("morph.hook_removed", { node: describeNode(o), hook: mounted.hookName });
     unmountHookNode(o);
   }
-  const wasContainer = o.hasAttribute("data-brazier-stream");
-  if (morphAttributes(o, n) && o.hasAttribute("data-brazier-hook")) hookTouched.push({ node: o, subtree: false });
-  if (o.hasAttribute("data-brazier-stream")) {
+  const wasContainer = hasAttr(o, "data-brazier-stream");
+  const previous = renderedAttrs.get(o);
+  if (morphAttributes(o, n, previous) && hasAttr(o, "data-brazier-hook")) hookTouched.push({ node: o, subtree: false });
+  renderedAttrs.set(o, n);
+  if (hasAttr(o, "data-brazier-stream")) {
     // A stream container: its children are the stream's items, which the
     // stream applier places after the render (renderStreamContainers). This
     // is LiveView's skipFromChildren for phx-update="stream". An element
@@ -2498,24 +2663,35 @@ function morphNode(o, n) {
     if (!wasContainer) removeAllStreamChildren(o);
     return;
   }
-  if (o.hasAttribute("data-brazier-preserve-children")) {
+  if (hasAttr(o, "data-brazier-preserve-children")) {
     // Other code owns these children, and may have added hook elements.
     hookTouched.push({ node: o, subtree: true });
     return;
   }
-  const isFormControl = o.tagName === "INPUT" || o.tagName === "TEXTAREA" || o.tagName === "SELECT";
-  if (isFormControl && o === morphFocused) {
-    // The user is typing here: keep their value while it is not yet
-    // reflected by the server (LiveView's rule for focused inputs).
-    if (inputLocked()) {
-      if (devMode) trace("morph.focused_input_kept", { name: o.getAttribute("name") || "" });
-      return;
-    }
-    if (formControlValuesDiffer(o, n)) syncFormControlState(o, n);
+  if (!isFormControlTag(tagNameOf(o))) {
+    morphChildren(o, n);
     return;
   }
-  morphChildren(o, n);
-  if (isFormControl) syncFormControlState(o, n);
+  const focused = o === morphFocused;
+  // The user is typing here: keep their value while it is not yet
+  // reflected by the server (LiveView's rule for focused inputs). The
+  // markup's value is not recorded as applied, so the render that carries
+  // the acknowledgement still writes it.
+  if (focused && inputLocked()) {
+    if (devMode) trace("morph.focused_input_kept", { name: getAttr(o, "name") || "" });
+    return;
+  }
+  if (!focused) morphChildren(o, n);
+  const next = formMarkupState(n);
+  const applied = renderedForm.get(o);
+  if (applied !== undefined && applied === next) {
+    // The view renders the value it rendered before: what the user changed
+    // since is theirs.
+    if (devMode && formControlValuesDiffer(o, n)) trace("morph.form_value_kept", { name: getAttr(o, "name") || "" });
+    return;
+  }
+  renderedForm.set(o, next);
+  if (formControlValuesDiffer(o, n)) syncFormControlState(o, n);
 }
 
 // An element's key: data-brazier-key, or else its id attribute. The id is
@@ -2524,17 +2700,17 @@ function morphNode(o, n) {
 // which no other element's key equals), so the form would match nothing and
 // be built again on every render, with its controls.
 function nodeKey(node) {
-  if (!node || node.nodeType !== 1) return null;
-  return node.getAttribute("data-brazier-key") || node.getAttribute("id") || null;
+  if (!node || nodeTypeOf(node) !== 1) return null;
+  return getAttr(node, "data-brazier-key") || getAttr(node, "id") || null;
 }
 
 function describeNode(node) {
-  if (!node || node.nodeType !== 1) return "";
-  const idAttr = node.getAttribute("id");
+  if (!node || nodeTypeOf(node) !== 1) return "";
+  const idAttr = getAttr(node, "id");
   const id = idAttr ? "#" + idAttr : "";
-  const key = node.getAttribute("data-brazier-key");
+  const key = getAttr(node, "data-brazier-key");
   const keyed = key ? `[data-brazier-key="${key}"]` : "";
-  return node.tagName.toLowerCase() + id + keyed;
+  return tagNameOf(node).toLowerCase() + id + keyed;
 }
 
 function formControlValuesDiffer(o, n) {
@@ -2556,12 +2732,31 @@ function formControlValuesDiffer(o, n) {
   return false;
 }
 
-// Returns whether any attribute of `o` changed.
-function morphAttributes(o, n) {
-  if (!o.hasAttribute("autofocus") && n.hasAttribute("autofocus")) autofocusQueue.push(o);
+// Returns whether any attribute of `o` changed. `previous` is the markup
+// `o` last took (renderedAttrs), or undefined for an element other code put
+// in the page. Only an attribute the view rendered before is removed when
+// the view stops rendering it; an ignored one is never set or removed.
+function morphAttributes(o, n, previous) {
+  if (!hasAttr(o, "autofocus") && hasAttr(n, "autofocus")) autofocusQueue.push(o);
+  const ignored = ignoredAttributes(n);
   let changed = false;
-  for (let i = o.attributes.length - 1; i >= 0; i--) if (!n.hasAttribute(o.attributes[i].name)) { o.removeAttribute(o.attributes[i].name); changed = true; }
-  for (let i = 0; i < n.attributes.length; i++) { const nm = n.attributes[i].name, v = n.attributes[i].value; if (o.getAttribute(nm) !== v) { o.setAttribute(nm, v); changed = true; } }
+  const oldAttrs = attributesOf(o);
+  for (let i = oldAttrs.length - 1; i >= 0; i--) {
+    const nm = oldAttrs[i].name;
+    if (hasAttr(n, nm) || (ignored !== null && ignored.has(nm))) continue;
+    if (previous !== undefined && !hasAttr(previous, nm)) {
+      if (devMode) trace("morph.attribute_kept", { node: describeNode(o), name: nm });
+      continue;
+    }
+    removeAttr(o, nm);
+    changed = true;
+  }
+  const newAttrs = attributesOf(n);
+  for (let i = 0; i < newAttrs.length; i++) {
+    const nm = newAttrs[i].name, v = newAttrs[i].value;
+    if (ignored !== null && ignored.has(nm)) continue;
+    if (getAttr(o, nm) !== v) { setAttr(o, nm, v); changed = true; }
+  }
   return changed;
 }
 
@@ -2592,10 +2787,10 @@ function syncFormControlState(o, n) {
 }
 
 function sameNode(a, b) {
-  if (a.nodeType !== b.nodeType) return false;
-  if (a.nodeType === 3) return true;
-  if (a.nodeType !== 1) return false;
-  if (a.tagName !== b.tagName) return false;
+  if (nodeTypeOf(a) !== nodeTypeOf(b)) return false;
+  if (nodeTypeOf(a) === 3) return true;
+  if (nodeTypeOf(a) !== 1) return false;
+  if (tagNameOf(a) !== tagNameOf(b)) return false;
   const aKey = nodeKey(a);
   const bKey = nodeKey(b);
   if (aKey || bKey) return aKey === bKey;

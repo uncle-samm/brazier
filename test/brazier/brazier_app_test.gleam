@@ -313,6 +313,45 @@ pub fn secure_headers_by_default_and_middleware_appends_test() {
 
 // --- other options ---
 
+pub fn head_html_calls_add_up_in_order_test() {
+  let cfg =
+    counter()
+    |> keyed
+    |> brazier.head_html("<meta name=\"a\">")
+    |> brazier.head_html("<link rel=\"b\">")
+    |> config
+  let assert Some("<meta name=\"a\"><link rel=\"b\">") = cfg.head_html
+}
+
+pub fn api_routes_calls_are_asked_in_order_test() {
+  let one = fn(n: Int) {
+    case n {
+      1 -> Some("first")
+      _ -> None
+    }
+  }
+  let both = fn(n: Int) {
+    case n {
+      1 | 2 -> Some("second")
+      _ -> None
+    }
+  }
+  let handler = brazier.first_answer(one, both)
+  // The earlier handler answers what it knows, even when a later one
+  // would too; the later one answers the rest; nobody answers the others.
+  let assert Some("first") = handler(1)
+  let assert Some("second") = handler(2)
+  let assert None = handler(3)
+  // Two calls keep both handlers: neither replaces the other.
+  let cfg =
+    counter()
+    |> keyed
+    |> brazier.api_routes(fn(_request) { None })
+    |> brazier.api_routes(fn(_request) { None })
+    |> config
+  let assert Some(_) = cfg.api_handler
+}
+
 pub fn options_reach_the_config_test() {
   let cfg =
     counter()

@@ -142,6 +142,192 @@ pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg), List(OutMsg)) {
 
 The parent pattern-matches the returned list in its own `update`.
 
+## Splitting a large app by page
+
+A small app keeps one `Model`, one `Msg` and one `update`. Past a few pages that one `update` grows into thousands of lines, every message type sits in one list, and every page's state lives for the whole session. Split it the way the nesting above does, with one module per page:
+
+- each page module has its own `Model`, `Msg`, `init`, `update` and `view`;
+- data every page reads (what the server knows, the signed-in user) stays in the root model and is passed to the page's `update` and `view` as an argument; the page does not keep a copy;
+- the root model holds the open page as one variant of a `Page` type, so a page's state starts with `init` when it opens and is dropped when another page opens;
+- the root `Msg` has one constructor per page that wraps that page's messages.
+
+`examples/routed` is a small app built this way. A page module:
+
+<!-- docs-check: module my_app/pages/repos -->
+```gleam
+// src/my_app/pages/repos.gleam
+import brazier/attribute
+import brazier/effect.{type Effect}
+import brazier/element.{type Element}
+import brazier/event
+import brazier/html
+import gleam/list
+import gleam/string
+
+/// What this page keeps while it is open: the search box.
+pub type Model {
+  Model(query: String)
+}
+
+pub type Msg {
+  Searched(String)
+}
+
+pub fn init() -> #(Model, Effect(Msg)) {
+  #(Model(query: ""), effect.none())
+}
+
+pub fn update(_model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
+  case msg {
+    Searched(query) -> #(Model(query:), effect.none())
+  }
+}
+
+/// `repos` is the root's shared data: the page reads it and keeps no copy.
+pub fn view(model: Model, repos: List(String)) -> Element(Msg) {
+  html.section([], [
+    html.input([
+      attribute.value(model.query),
+      event.on_input(Searched),
+      attribute.placeholder("Search"),
+    ]),
+    html.ul(
+      [],
+      list.filter(repos, string.contains(_, model.query))
+        |> list.map(fn(name) { html.li([], [html.text(name)]) }),
+    ),
+  ])
+}
+```
+
+The root routes, holds the shared data and the open page, and forwards each page's messages only while that page is open:
+
+<!-- docs-check: module my_app/pages/settings -->
+```gleam
+// src/my_app/pages/settings.gleam
+import brazier/effect.{type Effect}
+import brazier/element.{type Element}
+import brazier/event
+import brazier/html
+
+pub type Model {
+  Model(saved: Bool)
+}
+
+pub type Msg {
+  Saved
+}
+
+pub fn init() -> #(Model, Effect(Msg)) {
+  #(Model(saved: False), effect.none())
+}
+
+pub fn update(_model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
+  case msg {
+    Saved -> #(Model(saved: True), effect.none())
+  }
+}
+
+pub fn view(model: Model) -> Element(Msg) {
+  html.section([], [
+    html.button([event.on_click(Saved)], [html.text("Save")]),
+    case model.saved {
+      True -> html.p([], [html.text("Saved")])
+      False -> element.none()
+    },
+  ])
+}
+```
+
+<!-- docs-check: module my_app/root -->
+```gleam
+// src/my_app/root.gleam
+import brazier
+import brazier/effect.{type Effect}
+import brazier/element.{type Element}
+import brazier/html
+import brazier/router
+import gleam/uri.{type Uri}
+import my_app/pages/repos
+import my_app/pages/settings
+
+pub type Route {
+  ReposRoute
+  SettingsRoute
+}
+
+/// The open page and its state. Leaving a page drops its state.
+pub type Page {
+  ReposPage(repos.Model)
+  SettingsPage(settings.Model)
+}
+
+pub type Model {
+  /// `repos` is shared: every page that needs it gets it from here.
+  Model(repos: List(String), page: Page)
+}
+
+pub type Msg {
+  RouteChanged(Route)
+  ReposMsg(repos.Msg)
+  SettingsMsg(settings.Msg)
+}
+
+fn parse(uri: Uri) -> Result(Route, Nil) {
+  case router.segments(uri) {
+    [] -> Ok(ReposRoute)
+    ["settings"] -> Ok(SettingsRoute)
+    _ -> Error(Nil)
+  }
+}
+
+pub fn init(_ctx: brazier.Context) -> Result(#(Model, Effect(Msg)), brazier.InitError) {
+  let #(page, _) = repos.init()
+  Ok(#(Model(repos: ["brazier", "modorra"], page: ReposPage(page)), effect.none()))
+}
+
+pub fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
+  case msg, model.page {
+    RouteChanged(ReposRoute), _ -> {
+      let #(page, eff) = repos.init()
+      #(Model(..model, page: ReposPage(page)), effect.map(eff, ReposMsg))
+    }
+    RouteChanged(SettingsRoute), _ -> {
+      let #(page, eff) = settings.init()
+      #(Model(..model, page: SettingsPage(page)), effect.map(eff, SettingsMsg))
+    }
+    ReposMsg(page_msg), ReposPage(page) -> {
+      let #(page, eff) = repos.update(page, page_msg)
+      #(Model(..model, page: ReposPage(page)), effect.map(eff, ReposMsg))
+    }
+    SettingsMsg(page_msg), SettingsPage(page) -> {
+      let #(page, eff) = settings.update(page, page_msg)
+      #(Model(..model, page: SettingsPage(page)), effect.map(eff, SettingsMsg))
+    }
+    // A message for a page that is no longer open (sent just before a
+    // navigation) has nothing to change.
+    ReposMsg(_), _ | SettingsMsg(_), _ -> #(model, effect.none())
+  }
+}
+
+pub fn view(model: Model) -> Element(Msg) {
+  html.main([], [
+    case model.page {
+      ReposPage(page) -> repos.view(page, model.repos) |> element.map(ReposMsg)
+      SettingsPage(page) -> settings.view(page) |> element.map(SettingsMsg)
+    },
+  ])
+}
+
+pub fn main() {
+  brazier.application(init:, update:, view:)
+  |> brazier.with_router(parse:, on_change: RouteChanged)
+  |> brazier.start(8080)
+}
+```
+
+The root's `update` stays one short case per page however large the pages grow, and each page's tests call its own `update` and `view` with the shared data they need.
+
 ## Migrating from `brazier/component`
 
 | Old | New |
