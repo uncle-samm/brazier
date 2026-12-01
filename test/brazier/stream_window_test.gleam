@@ -6,6 +6,9 @@ import brazier/internal/stream_op.{type Limit, type Op, Back, Front, Op}
 import brazier/internal/stream_window.{
   type Applied, type Windows, Applied, Change, Delta, DeltaInsert,
 }
+import gleam/dynamic/decode
+import gleam/int
+import gleam/json
 import gleam/list
 import gleam/string
 
@@ -120,7 +123,7 @@ pub fn prepend_into_full_keep_last_trims_the_new_item_test() {
   let applied = apply(windows, [insert(last(2), "z", Front)])
   let assert ["a", "b"] = keys_of(applied.windows)
   let assert [] = applied.changes
-  let assert "[]" = applied.streams_json
+  let assert True = applied.frames == stream_window.no_frames
 }
 
 pub fn append_into_full_keep_first_trims_the_new_item_test() {
@@ -426,17 +429,146 @@ pub fn reset_counts_one_op_per_item_test() {
     ])
 }
 
-pub fn frame_over_the_bound_refuses_the_whole_update_test() {
+pub fn entries_over_the_frame_bound_are_split_across_frames_test() {
+  let windows = seeded(last(5), ["a", "b", "c"])
+  let ops = [
+    delete(last(5), "a"),
+    delete(last(5), "b"),
+    insert(last(5), "d", Back),
+    insert(last(5), "e", Back),
+    insert(last(5), "f", Back),
+  ]
+  let assert Ok(whole) = stream_window.apply_update(windows, ops, limits())
+  let assert stream_window.Frames(first: one, rest: []) = whole.frames
+  // A bound that takes the header with one key or one insert, not two.
+  let assert [Change(delta:, ..)] = whole.changes
+  let header =
+    string.byte_size(stream_window.encode_delta(
+      stream_window.Delta(..delta, deletes: [], inserts: []),
+    ))
+  let assert Ok(insert_bytes) =
+    list.map(delta.inserts, fn(insert) {
+      string.byte_size(stream_window.encode_delta(
+        stream_window.Delta(..delta, deletes: [], inserts: [insert]),
+      ))
+    })
+    |> list.reduce(int.max)
+  let max = insert_bytes + 2
+  let small = stream_window.Limits(..limits(), frame_max_bytes: max)
+  let assert Ok(split) = stream_window.apply_update(windows, ops, small)
+  // The windows and changes are the same; only the frames differ.
+  assert split.windows == whole.windows && split.changes == whole.changes
+  let frames = stream_window.frames_to_list(split.frames)
+  let assert True = list.all(frames, fn(f) { string.byte_size(f) <= max })
+  assert list.length(frames) > 1
+  let assert True = header + 2 < max
+  // Deletes before inserts, inserts in ascending order, no reset after the
+  // first part: the parts' deletes and inserts are the whole's, in order.
+  let parts =
+    list.flat_map(frames, fn(text) {
+      let assert Ok(entries) = json.parse(text, decode.list(entry_decoder()))
+      entries
+    })
+  let #(deletes, inserts) =
+    list.fold(parts, #([], []), fn(acc, part) {
+      let #(deletes, inserts) = acc
+      let assert False = part.reset
+      #(list.append(deletes, part.deletes), list.append(inserts, part.inserts))
+    })
+  assert deletes == delta.deletes
+  assert inserts == list.map(delta.inserts, fn(insert) { insert.at })
+  let assert True = string.byte_size(one) > max
+}
+
+pub fn a_part_over_the_frame_bound_on_its_own_refuses_the_update_test() {
   let windows = seeded(last(5), ["a"])
   let ops = [insert(last(5), "b", Back)]
   let assert Ok(applied) = stream_window.apply_update(windows, ops, limits())
-  let bytes = string.byte_size(applied.streams_json)
+  let assert stream_window.Frames(first: json_text, rest: []) = applied.frames
+  // One part with one insert: the frame is the smallest it can be.
+  let bytes = string.byte_size(json_text)
   let at_bound = stream_window.Limits(..limits(), frame_max_bytes: bytes)
   let assert Ok(_) = stream_window.apply_update(windows, ops, at_bound)
   let over = stream_window.Limits(..limits(), frame_max_bytes: bytes - 1)
   let assert Error(stream_window.FrameTooLarge(bytes: refused, max: max)) =
     stream_window.apply_update(windows, ops, over)
   let assert True = refused == bytes && max == bytes - 1
+}
+
+pub fn a_reset_is_in_the_first_part_only_test() {
+  let keys = ["a", "b", "c", "d"]
+  let assert Ok(whole) =
+    stream_window.apply_update(
+      stream_window.new(keep_items: False),
+      [reset(last(5), keys)],
+      limits(),
+    )
+  let small = stream_window.Limits(..limits(), frame_max_bytes: 150)
+  let assert Ok(split) =
+    stream_window.apply_update(
+      stream_window.new(keep_items: False),
+      [reset(last(5), keys)],
+      small,
+    )
+  assert split.windows == whole.windows
+  let parts =
+    list.flat_map(stream_window.frames_to_list(split.frames), fn(text) {
+      let assert True = string.byte_size(text) <= 150
+      let assert Ok(entries) = json.parse(text, decode.list(entry_decoder()))
+      entries
+    })
+  let assert [first, ..later] = parts
+  let assert True = first.reset
+  let assert True = list.all(later, fn(part) { !part.reset })
+  assert list.flat_map(parts, fn(part) { part.inserts }) == [0, 1, 2, 3]
+}
+
+pub fn several_streams_share_a_frame_while_they_fit_test() {
+  let windows = stream_window.new(keep_items: False)
+  let ops = [
+    Op(
+      name: "s",
+      limit: last(5),
+      action: stream_op.Insert("a", item("a"), Back),
+    ),
+    Op(
+      name: "t",
+      limit: last(5),
+      action: stream_op.Insert("b", item("b"), Back),
+    ),
+  ]
+  let assert Ok(whole) = stream_window.apply_update(windows, ops, limits())
+  let assert stream_window.Frames(first: one, rest: []) = whole.frames
+  let max = string.byte_size(one)
+  // At the whole's size, one frame; one byte less, one stream each.
+  let assert Ok(fits) =
+    stream_window.apply_update(
+      windows,
+      ops,
+      stream_window.Limits(..limits(), frame_max_bytes: max),
+    )
+  let assert stream_window.Frames(rest: [], ..) = fits.frames
+  let assert Ok(split) =
+    stream_window.apply_update(
+      windows,
+      ops,
+      stream_window.Limits(..limits(), frame_max_bytes: max - 1),
+    )
+  let assert [_, _] = stream_window.frames_to_list(split.frames)
+}
+
+type Part {
+  Part(reset: Bool, deletes: List(String), inserts: List(Int))
+}
+
+fn entry_decoder() -> decode.Decoder(Part) {
+  use reset <- decode.field("reset", decode.bool)
+  use deletes <- decode.field("deletes", decode.list(decode.string))
+  use inserts <- decode.field(
+    "inserts",
+    decode.list(decode.at(["at"], decode.int)),
+  )
+  decode.success(Part(reset:, deletes:, inserts:))
 }
 
 pub fn item_over_the_bound_is_refused_and_the_rest_applied_test() {
@@ -765,11 +897,15 @@ pub fn delta_wire_text_test() {
     stream_window.encode_deltas([reset, reset])
 }
 
-pub fn applied_streams_json_is_the_encoded_changes_test() {
+pub fn applied_frames_are_the_encoded_changes_test() {
   let applied =
     apply(seeded(last(3), ["a", "b", "c"]), [insert(last(3), "d", Back)])
-  let assert Applied(streams_json:, changes: [Change(delta:, ..)], ..) = applied
-  let assert True = streams_json == stream_window.encode_deltas([delta])
+  let assert Applied(
+    frames: stream_window.Frames(first:, rest: []),
+    changes: [Change(delta:, ..)],
+    ..,
+  ) = applied
+  let assert True = first == stream_window.encode_deltas([delta])
 }
 
 // --- Descriptions -----------------------------------------------------------
@@ -798,7 +934,7 @@ pub fn describe_op_reason_names_the_sizes_test() {
 pub fn describe_update_refusal_names_the_sizes_test() {
   let assert "the update carries 1001 stream ops, over the limit of 1000" =
     stream_window.describe_update_refusal(stream_window.TooManyOps(1001, 1000))
-  let assert "the update's stream entries are 2000000 bytes, over the frame limit of 1048576" =
+  let assert "one part of a stream entry that cannot be split (its header with one key or item) makes a frame of 2000000 bytes, over the frame limit of 1048576" =
     stream_window.describe_update_refusal(stream_window.FrameTooLarge(
       2_000_000,
       1_048_576,

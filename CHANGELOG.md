@@ -23,7 +23,68 @@ which publishes to Hex after the `hex` environment is approved.
 
 ## [Unreleased]
 
+### Changed
+
+- Stream entries over `stream_frame_max_bytes` in one update are split
+  across frames instead of refused: the first array rides the update's
+  frame and the rest follow at once on empty patches. An app no longer
+  cuts its items or its pages of items to fit 1 MB; each item is still at
+  most `stream_item_max_bytes`. Only a key or an item that does not fit a
+  frame with its entry's header refuses the update (`frame_too_large`).
+  No wire change.
+
+## [0.2.0] - 2026-12-01
+
+### Changed (breaking)
+
+- The client's morph changes what the view changed and leaves alone what
+  it never rendered, as Lustre's and React's reconcilers do. Before, every
+  render made every element match the markup exactly, so the browser's and
+  scripts' own state was undone on each render: a `<details>` the user
+  opened shut again, a `<dialog>` closed, an attribute a script set (such
+  as `aria-current`) was taken off, and a form field the view gave no
+  value was emptied unless it had focus. Now:
+  - an attribute the view never rendered on an element stays; one the view
+    rendered and then stops rendering is removed; a rendered attribute that
+    drifted is still set back to the view's value;
+  - a form field's value (a text field's `value`, a checkbox's `checked`,
+    a select's options) is written only when the view renders a different
+    value than it last rendered for that field, or when the field is new.
+    A field the view never gives a value keeps what was typed, focused or
+    not. To put a field back to a value it already showed (clearing a form
+    after a submit that the view rendered empty before), give the form a
+    new key (`element.keyed`);
+  - what the server rendered counts as rendered, so a `<details>` opened
+    before the client booted stays open too.
+  Apps that relied on a render taking off attributes it never set, or on
+  a render emptying a field it never filled, now see the browser's state
+  kept.
+- `brazier.api_routes` adds a handler instead of replacing the one before:
+  handlers are asked in the order they were added, and the first `Some`
+  answers. Before, a second call silently dropped the first handler.
+- `brazier.head_html` adds its HTML after what earlier calls gave, instead
+  of replacing it.
+
 ### Added
+
+- `attribute.ignore_attributes(names)`: the morph never sets or removes
+  these attributes on the element after it is inserted (LiveView's
+  `JS.ignore_attributes`), for an attribute the view renders once and then
+  hands to the browser, such as a `<details>` that starts open.
+- `event.on_toggle(fn(Bool) -> msg)`: whether a `<details>` is open, on
+  `toggle`.
+- `SecurityLimits.listen_address` (and `ListenerOptions.address`): the
+  address the listener binds, such as `"127.0.0.1"` to take connections from
+  the machine only, or `"::1"`. An address that does not parse (a host name
+  included) fails the start. The default, `None`, listens on every IPv4
+  interface as before.
+- Hooks can be registered before the client boots, in any script order:
+  `(window.brazierHooks = window.brazierHooks || []).push([name, hook])`.
+  Queued hooks register at boot and a push after boot registers at once.
+  `registerHook` now refuses a hook that is not an object of `mount`,
+  `update` and `unmount` functions.
+- `docs/COMPONENTS.md`: splitting a large app by page, with compiled
+  samples.
 
 - `brazier/web_push`: notifications on phones and computers sent by the
   app's own server, with no third party that can read them (RFC 8030, RFC
@@ -45,6 +106,15 @@ which publishes to Hex after the `hex` environment is approved.
 
 ### Fixed
 
+- A form with a control named after a DOM member the morph reads
+  (`attributes`, `tagName`, `nodeType`, `firstChild`, `nextSibling`,
+  `parentNode`, `getAttribute`, `hasAttribute`, `setAttribute`,
+  `removeAttribute`, `insertBefore`, `removeChild`, `cloneNode`,
+  `querySelectorAll`) keeps its element and its controls across renders,
+  and events inside it reach their handlers. A form exposes its controls as
+  properties of itself, ahead of its own properties and methods, so on such
+  a form the morph read the control instead. The morph and the event
+  dispatch now read every element through `Element.prototype`.
 - A form with a control named `id` (`<input name="id">`) keeps its element
   across renders. The client's morph read an element's key from the `id`
   property, and on such a form that property is the control, not the form's

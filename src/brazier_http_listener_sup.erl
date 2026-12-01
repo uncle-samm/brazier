@@ -37,7 +37,7 @@
 %% ranch_sup's part for its own children.
 -behaviour(supervisor).
 
--export([start_link/10]).
+-export([start_link/11]).
 -export([init/1]).
 %% For listener_start_failure_test: a cause the test machine's OS may never
 %% produce (a non-root bind to port 1 succeeds on macOS).
@@ -55,7 +55,7 @@
 %% Gleam shape: {ok, Pid} | {error, Description :: binary()}. The
 %% supervisor is linked to the caller on success; on an error no process of
 %% the tree is left and the caller got no exit signal.
-start_link(Name, Port, Handler, MaxConns, MaxPerIp, Trusted, DrainMs, Backlog, SendTimeoutMs,
+start_link(Name, Port, Address, Handler, MaxConns, MaxPerIp, Trusted, DrainMs, Backlog, SendTimeoutMs,
            Acceptors) ->
     true = brazier_http_conns:is_name(Name),
     true = is_integer(DrainMs) andalso DrainMs >= 0,
@@ -70,7 +70,7 @@ start_link(Name, Port, Handler, MaxConns, MaxPerIp, Trusted, DrainMs, Backlog, S
           shutdown => DrainMs + ?CONNS_STOP_MARGIN_MS,
           type => worker},
         #{id => listen_socket,
-          start => {brazier_http_listen_socket, start_link, [Name, Backlog, SendTimeoutMs]},
+          start => {brazier_http_listen_socket, start_link, [Name, Address, Backlog, SendTimeoutMs]},
           restart => permanent,
           shutdown => ?LISTEN_SOCKET_SHUTDOWN_MS,
           type => worker},

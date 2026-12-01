@@ -258,6 +258,11 @@ pub type SecurityLimits {
     /// `BRAZIER_SHUTDOWN_TIMEOUT` overrides it for an application. Default:
     /// 5000.
     drain_timeout_ms: Int,
+    /// The local address the listener binds, such as `"127.0.0.1"` to take
+    /// connections from this machine only, or `"::1"`. `None` listens on
+    /// every IPv4 interface. An address that does not parse fails the start.
+    /// Default: `None`.
+    listen_address: Option(String),
     /// Reverse proxies (IP addresses or CIDRs) whose `forwarding_header` is
     /// believed. Parsed once, when the listener starts. Empty means the
     /// socket peer address is always the client address. Default: [].
@@ -329,8 +334,10 @@ pub type SecurityLimits {
     /// refused (`too_many_ops`); its model part is still sent. Default: 1000.
     stream_ops_max_per_update: Int,
     /// The largest `streams` array of one frame, in bytes. An update whose
-    /// entries are larger has every stream op refused (`frame_too_large`).
-    /// Default: 1048576 (1MB).
+    /// entries are larger is split across frames: the first rides the
+    /// update's frame and the rest follow on empty patches. Only a key or
+    /// an item that does not fit a frame with its entry's header has every
+    /// stream op refused (`frame_too_large`). Default: 1048576 (1MB).
     stream_frame_max_bytes: Int,
     /// The longest stream key, in bytes. An op with a longer key is refused
     /// (`key_too_large`). Default: 256.
@@ -386,6 +393,7 @@ pub fn default_security_limits() -> SecurityLimits {
     max_keepalive_requests: 1000,
     send_timeout_ms: 30_000,
     drain_timeout_ms: 5000,
+    listen_address: None,
     trusted_proxies: [],
     forwarding_header: ip.NoForwardingHeader,
     max_ws_connections_per_ip: 100,
@@ -4496,6 +4504,7 @@ pub fn to_listener_options(config: TransportConfig) -> server.ListenerOptions {
     trusted_proxies: limits.trusted_proxies,
     send_timeout_ms: limits.send_timeout_ms,
     drain_timeout_ms: limits.drain_timeout_ms,
+    address: limits.listen_address,
   )
 }
 

@@ -172,6 +172,7 @@ The `data-brazier-*` names that are app API:
 | `data-brazier-hook` | `attribute.hook(name)` |
 | `data-brazier-hook-watch` | `attribute.watch(names)` |
 | `data-brazier-preserve-children` | `attribute.ignore_updates()` |
+| `data-brazier-ignore-attributes` | `attribute.ignore_attributes(names)` |
 | `data-brazier-external` | `attribute.data("brazier-external", "")` on a link the client must not navigate itself (see [ROUTING.md](ROUTING.md#links)) |
 
 **`attribute.unsafe_srcdoc(html)`** gives an `<iframe>` a whole document.
@@ -191,13 +192,56 @@ Any other value, such as `javascript:alert(1)`, drops the attribute and logs
 a warning. The scheme is read as a browser reads it, one code point at a
 time. See [SECURITY.md](SECURITY.md#url-policy).
 
+### What a render changes
+
+Each render morphs the page into the view's new markup, and changes only
+what the view changed. What the view never rendered on an element is left
+to the browser and to scripts, as in Lustre and React:
+
+- An attribute the view never rendered on an element stays across renders:
+  `open` on a `<details>` the user opened or a `<dialog>` a script showed,
+  `aria-current` set by a script. An attribute the view rendered and then
+  stops rendering is removed, and a rendered attribute that something else
+  changed is set back to the view's value.
+- A form field's value (a text field's or a textarea's `value`, a checkbox's
+  or a radio's `checked`, a select's `selected` options) is written only
+  when the view renders a different value than it last rendered for that
+  field, or when the field is new. A field the view never gives a value
+  keeps what the user typed; a field with `attribute.value(model.text)`
+  shows each new value of `model.text`. A focused field also waits until
+  the server has acknowledged the user's events (LiveView's rule). To put a
+  field back to a value it already showed, for example to empty a form after
+  a submit when the view rendered it empty before, give the form a new key
+  with `element.keyed`.
+- What the server rendered counts as rendered: a `<details>` opened before
+  the client booted stays open.
+
+`attribute.ignore_attributes(["open"])` hands an attribute to the browser
+even when the view renders it: the element is inserted with it, and later
+renders never set or remove it (a `<details>` that starts open and is then
+the user's). `event.on_toggle` tells the model when a `<details>` opens or
+shuts, for a view that renders `open` from the model.
+
 ### Client hooks
 
 | Function | LiveView | Description |
 |----------|----------|-------------|
 | `attribute.ignore_updates()` | `phx-update="ignore"` | The browser does not touch the element's children after the first render |
+| `attribute.ignore_attributes(["open"])` | `JS.ignore_attributes` | Later renders never set or remove these attributes of the element |
 | `attribute.hook("Chart")` | `phx-hook` | Attaches the JavaScript hook registered with `window.brazierClient.registerHook("Chart", hook)`; the client calls its `mount(node)` and `unmount(node, state)` |
 | `attribute.watch(["data-points"])` | | Attribute changes that call the hook's `update(node, state)` |
+
+A hook script can run before or after the client bundle. Registering
+through `window.brazierHooks` works in either order: a hook pushed before
+the client boots is registered at boot, and one pushed after is registered
+at once.
+
+```js
+(window.brazierHooks = window.brazierHooks || []).push([
+  "Chart",
+  { mount(node) { /* ... */ }, update(node, state) {}, unmount(node, state) {} },
+]);
+```
 
 ## Events (`brazier/event`)
 
@@ -209,6 +253,7 @@ time. See [SECURITY.md](SECURITY.md#url-policy).
 | `event.on_input(fn(String) -> msg)` | input | `event.target.value` |
 | `event.on_change(fn(String) -> msg)` | change | `event.target.value` |
 | `event.on_check(fn(Bool) -> msg)` | change | `event.target.checked` |
+| `event.on_toggle(fn(Bool) -> msg)` | toggle | `event.target.open` of a `<details>` |
 | `event.on_submit(fn(List(#(String, String))) -> msg)` | submit | The form's string fields; the browser's submission is prevented |
 | `event.on_keydown(fn(String) -> msg)`, `on_keyup`, `on_keypress` | key events | `event.key` |
 | `event.on_focus(msg)`, `on_blur` | focus, blur | `msg` |

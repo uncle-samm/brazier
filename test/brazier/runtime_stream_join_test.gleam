@@ -73,6 +73,56 @@ pub fn a_later_join_that_changes_the_route_is_sent_the_routes_entries_test() {
   let assert [#(_, False, [], [#("x", 2)])] = entries(f2)
 }
 
+pub fn entries_over_the_frame_bound_follow_on_empty_patches_test() {
+  let name = unique("log")
+  let c1 = unique("c")
+  let c2 = unique("c")
+  // A part with one feed line fits; a part with two does not.
+  let limits =
+    stream_window.Limits(
+      ..stream_window.default_limits(),
+      frame_max_bytes: split_bound,
+    )
+  let rt = start(config_with(name, False, [], limits))
+  let s1 = connect(rt, c1)
+  let assert [transport.SendModelSync(streams_json: "[]", ..)] =
+    join(rt, c1, s1, "/")
+  let s2 = connect(rt, c2)
+  let received2 = join(rt, c2, s2, "/feed")
+  // The joined connection: the route's patch with the first part, then an
+  // empty patch at the same revision with the second.
+  let received1 = await.settle(rt, s1)
+  let assert [
+    transport.SendPatch(version: 1, ack_clock: 0, streams_json: f1a, ..),
+    transport.SendPatch(
+      ops_json: "[]",
+      version: 1,
+      ack_clock: 0,
+      streams_json: f1b,
+    ),
+  ] = received1
+    as string.inspect(received1)
+  let assert [#(_, True, [], [#("f1", 0)])] = entries(f1a)
+  let assert [#(_, False, [], [#("f2", 1)])] = entries(f1b)
+  // The joiner: its model_sync with the first part, then the second.
+  let assert [
+    transport.SendModelSync(version: 1, streams_json: f2a, ..),
+    transport.SendPatch(ops_json: "[]", version: 1, streams_json: f2b, ..),
+  ] = received2
+    as string.inspect(received2)
+  let assert [#(_, True, [], [#("f1", 0)])] = entries(f2a)
+  let assert [#(_, False, [], [#("f2", 1)])] = entries(f2b)
+  let assert True =
+    list.all([f1a, f1b, f2a, f2b], fn(frame) {
+      string.byte_size(frame) <= split_bound
+    })
+  // Both windows hold the whole change: the next insert lands after it.
+  event(rt, c1, "log", "x", 1)
+  let #(f1, f2) = both_frames(rt, s1, s2)
+  let assert [#(_, False, [], [#("x", 2)])] = entries(f1)
+  let assert [#(_, False, [], [#("x", 2)])] = entries(f2)
+}
+
 pub fn a_rejoin_that_changes_the_route_is_sent_the_routes_entries_test() {
   let name = unique("log")
   let c1 = unique("c")
@@ -263,7 +313,7 @@ pub fn an_update_over_the_frame_bound_for_one_connection_is_refused_for_all_test
   assert reason2 == reason
   assert string.starts_with(
     reason,
-    "Refused every stream op of the update: the update's stream entries are ",
+    "Refused every stream op of the update: one part of a stream entry that cannot be split (its header with one key or item) makes a frame of ",
   )
   assert string.ends_with(
     reason,
@@ -293,6 +343,9 @@ pub fn an_update_over_the_frame_bound_for_one_connection_is_refused_for_all_test
 const frame_bound = 250
 
 const big_text_bytes = 300
+
+/// The feed reset's entry with one line fits; with both lines it does not.
+const split_bound = 170
 
 // --- The app -----------------------------------------------------------------
 

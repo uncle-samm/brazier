@@ -32,6 +32,7 @@ pub type SecurityLimits {
     max_keepalive_requests: Int,      // 1000 per connection
     send_timeout_ms: Int,             // 30000 per blocked socket send
     drain_timeout_ms: Int,            // 5000 for open connections on stop
+    listen_address: Option(String),   // None: every IPv4 interface (see Listen Address)
     trusted_proxies: List(String),    // [] (see Trusted Proxies)
     forwarding_header: ip.ForwardingHeader, // ip.NoForwardingHeader
     // WebSocket limits
@@ -262,6 +263,19 @@ for the gated page is not sent over the socket.
 **HTTP middleware:** The `middleware.rate_limit(limiter)` middleware returns HTTP 429 (with `Retry-After` set to the window length) when a client exceeds the configured request rate. It keys on the socket peer address and ignores `X-Forwarded-For` / `Forwarded`, so a client cannot get a fresh budget by inventing addresses. Behind a reverse proxy use `middleware.rate_limit_behind_proxies(limiter, trusted)` (see Trusted Proxies). A request whose peer address cannot be read gets 400.
 
 The limiter (`brazier/rate_limit`) is a fixed-window counter in an ETS table owned by a dedicated process, linked to and monitoring its creator. Memory is bounded: expired windows are swept every window, and the table holds at most `max_keys` clients (default `rate_limit.default_max_keys`, 100,000; set it with `rate_limit.new_with_max_keys`). At the cap, new clients are refused (fail closed) while known clients keep their budget, and every sweep logs an error with the number of refusals. If the limiter process is gone, every check is refused and logged.
+
+## Listen Address
+
+`SecurityLimits.listen_address` is the one local address the listener binds.
+`Some("127.0.0.1")` (or `Some("::1")`) takes connections from the machine
+only, which is what an app behind a reverse proxy or a sign-in proxy on the
+same host wants: the port then answers nothing on the host's other
+addresses, with or without a firewall. The default, `None`, listens on every
+IPv4 interface. The value must be an IPv4 or IPv6 address, parsed strictly
+when the listener is built (`inet:parse_strict_address`): a host name such
+as `"localhost"` is refused, so the bind never depends on DNS, and an
+address that does not parse fails the start with
+`address must be an IPv4 or IPv6 address such as 127.0.0.1 or ::1`.
 
 ## Trusted Proxies
 
@@ -577,7 +591,7 @@ the largest limit the wire and the browser client accept.
 | `stream_key_max_bytes` | 256 | The op is refused (`key_too_large`); an empty key is refused too (`key_empty`) |
 | `stream_item_max_bytes` | 65536 | The op is refused (`item_too_large`) |
 | `stream_ops_max_per_update` | 1000 | Every stream op of the update is refused (`too_many_ops`) |
-| `stream_frame_max_bytes` | 1048576 | Every stream op of the update is refused (`frame_too_large`) |
+| `stream_frame_max_bytes` | 1048576 | The update's entries are split across frames; only one key or item that does not fit a frame with its entry's header has every stream op of the update refused (`frame_too_large`) |
 
 A refused op is not applied, so the server's windows still match what each
 client holds. The runtime logs it at error with the stream, the size and

@@ -6,6 +6,7 @@
 /// drops the attribute and logs a warning.
 ///
 /// Reference: Lustre's `lustre/attribute`.
+import brazier/internal/ascii
 import brazier/internal/render
 import brazier/internal/url
 import brazier/log
@@ -297,6 +298,42 @@ pub fn draggable(on: Bool) -> Attribute(msg) {
 /// touch them after the first render. LiveView's `phx-update="ignore"`.
 pub fn ignore_updates() -> Attribute(msg) {
   attribute("data-brazier-preserve-children", "true")
+}
+
+/// Leave these attributes of this element to the browser and to client
+/// code: the element is inserted with them as rendered, and later renders
+/// never set or remove them. LiveView's `JS.ignore_attributes`.
+///
+/// The morph already leaves alone an attribute the view never rendered on
+/// an element (`open` on a `<details>` the user opened), so this is for an
+/// attribute the view renders once and then hands over, such as a
+/// `<details>` that starts open:
+///
+/// ```gleam
+/// html.details(
+///   [attribute.boolean("open", True), attribute.ignore_attributes(["open"])],
+///   [html.summary([], [html.text("More")])],
+/// )
+/// ```
+///
+/// Each name is a literal in the view: a name the name policy refuses
+/// (`attribute`), or one in the `data-brazier-*` namespace, which the client
+/// must keep in step with the view, is a bug and crashes. Names are
+/// lowercased, as the browser stores them.
+pub fn ignore_attributes(names: List(String)) -> Attribute(msg) {
+  let names = list.map(names, ascii.lowercase)
+  list.each(names, fn(name) {
+    let assert True =
+      render.is_valid_attribute_name(name)
+      && !string.starts_with(name, render.reserved_prefix)
+      as {
+        "brazier/attribute.ignore_attributes: "
+        <> string.inspect(name)
+        <> " is not an attribute name the morph may leave alone"
+      }
+    Nil
+  })
+  attribute("data-brazier-ignore-attributes", string.join(names, " "))
 }
 
 /// Attach a client hook registered with `Brazier.hooks` in JavaScript.

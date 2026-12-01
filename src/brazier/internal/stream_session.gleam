@@ -27,9 +27,9 @@
 /// entry, per connection.
 import brazier/internal/stream_op.{type Op}
 import brazier/internal/stream_window.{
-  type Change, type Delta, type Limits, type OpRefusal, type UpdateRefusal,
-  type Windows, FrameTooLarge, ItemTooLarge, ItemsNotKept, KeyTooLarge,
-  TooManyOps,
+  type Change, type Delta, type Frames, type Limits, type OpRefusal,
+  type UpdateRefusal, type Windows, FrameTooLarge, ItemTooLarge, ItemsNotKept,
+  KeyTooLarge, TooManyOps,
 }
 import brazier/log
 import brazier/telemetry
@@ -58,9 +58,10 @@ pub opaque type Streams {
 pub type Update {
   Update(
     streams: Streams,
-    /// The encoded `streams` array for each joined connection. A connection
-    /// with no entry is sent `[]`.
-    frames: Dict(String, String),
+    /// The encoded `streams` arrays for each joined connection: the first
+    /// rides the update's frame, the rest follow it on empty patches. A
+    /// connection with no entry is sent `[]`.
+    frames: Dict(String, Frames),
     /// The reasons of the `error` frames to send to the joined connections,
     /// one per refusal group. Each was logged at error.
     errors: List(String),
@@ -78,12 +79,23 @@ pub fn new(names: List(String), limits: Limits) -> Streams {
   )
 }
 
-/// The `streams` array of `update` for `conn_id`: `[]` when the update
-/// changed nothing that connection holds.
+/// The `streams` array of `update` for `conn_id` that rides the update's
+/// own frame: `[]` when the update changed nothing that connection holds.
 pub fn frame(update: Update, conn_id: String) -> String {
+  frames(update, conn_id).first
+}
+
+/// The `streams` arrays of `update` for `conn_id` that follow the update's
+/// frame, each on an empty patch, in order: none unless its entries are
+/// over the frame bound.
+pub fn rest(update: Update, conn_id: String) -> List(String) {
+  frames(update, conn_id).rest
+}
+
+fn frames(update: Update, conn_id: String) -> Frames {
   case dict.get(update.frames, conn_id) {
-    Ok(json) -> json
-    Error(Nil) -> empty_frame
+    Ok(frames) -> frames
+    Error(Nil) -> stream_window.no_frames
   }
 }
 
@@ -92,12 +104,12 @@ pub fn has_entries(update: Update) -> Bool {
   dict.size(update.frames) > 0
 }
 
-/// The `streams` array of `update` for `conn_id`, and `update` without it:
-/// for a connection whose entries ride another frame than the update's
-/// broadcast (a joiner's, in its join `model_sync`).
-pub fn take_frame(update: Update, conn_id: String) -> #(String, Update) {
+/// The `streams` arrays of `update` for `conn_id`, and `update` without
+/// them: for a connection whose entries ride another frame than the
+/// update's broadcast (a joiner's, in its join `model_sync`).
+pub fn take_frames(update: Update, conn_id: String) -> #(Frames, Update) {
   #(
-    frame(update, conn_id),
+    frames(update, conn_id),
     Update(..update, frames: dict.delete(update.frames, conn_id)),
   )
 }
@@ -169,9 +181,9 @@ fn apply_known(
                 log_first_use(streams.seen, applied.windows, accepted, cause)
               let frames =
                 list.fold(sent, dict.new(), fn(frames, entry) {
-                  let #(conn_id, json, changes) = entry
+                  let #(conn_id, conn_frames, changes) = entry
                   report_changes(changes, conn_id, cause)
-                  dict.insert(frames, conn_id, json)
+                  dict.insert(frames, conn_id, conn_frames)
                 })
               #(
                 Update(
@@ -202,7 +214,7 @@ fn apply_to_connections(
   accepted: List(Op),
   joined: List(String),
 ) -> Result(
-  #(Dict(String, Windows), List(#(String, String, List(Change)))),
+  #(Dict(String, Windows), List(#(String, Frames, List(Change)))),
   #(String, UpdateRefusal),
 ) {
   case accepted {
@@ -239,10 +251,7 @@ fn apply_to_connections(
               [] -> Ok(#(connections, sent))
               changes ->
                 Ok(
-                  #(connections, [
-                    #(conn_id, applied.streams_json, changes),
-                    ..sent
-                  ]),
+                  #(connections, [#(conn_id, applied.frames, changes), ..sent]),
                 )
             }
           }
@@ -256,8 +265,9 @@ fn apply_to_connections(
 ///
 /// - The runtime's first join: every window `init` and the messages before
 ///   the join filled is sent as a `reset` entry with its items, and the
-///   items are dropped (7.2). Entries over the frame bound are refused:
-///   the windows are emptied, since the client then holds nothing.
+///   items are dropped (7.2). Entries over the frame bound are split
+///   across frames; one part over it on its own is refused: the windows
+///   are emptied, since the client then holds nothing.
 /// - A connection that already has windows (a rejoin on the same socket):
 ///   no item is kept to send again, so its windows stay and it is sent
 ///   `[]`; a rejoin while they hold keys is logged at warning.
@@ -270,7 +280,7 @@ fn apply_to_connections(
 pub fn join(
   streams: Streams,
   conn_id: String,
-) -> #(Streams, String, List(String)) {
+) -> #(Streams, Frames, List(String)) {
   case dict.get(streams.connections, conn_id) {
     Ok(windows) -> {
       case stream_window.key_count(windows) {
@@ -285,7 +295,7 @@ pub fn join(
               <> " key(s); their items are not kept, so none is sent again",
           )
       }
-      #(streams, empty_frame, [])
+      #(streams, stream_window.no_frames, [])
     }
     Error(Nil) ->
       case stream_window.snapshot(streams.session) {
@@ -302,7 +312,7 @@ pub fn join(
               conn_id,
               stream_window.new(keep_items: False),
             ),
-            empty_frame,
+            stream_window.no_frames,
             [],
           )
         }
@@ -318,9 +328,9 @@ fn first_join(
   conn_id: String,
   deltas: List(Delta),
   keys_only: Windows,
-) -> #(Streams, String, List(String)) {
-  case stream_window.check_frame(deltas, streams.limits) {
-    Ok(json) -> {
+) -> #(Streams, Frames, List(String)) {
+  case stream_window.split_frames(deltas, streams.limits) {
+    Ok(frames) -> {
       case deltas {
         [] -> Nil
         _ ->
@@ -337,14 +347,16 @@ fn first_join(
         report_delta(delta, list.length(delta.inserts), 0, 0, conn_id, "join")
       })
       let streams = Streams(..streams, session: keys_only)
-      #(add_connection(streams, conn_id, keys_only), json, [])
+      #(add_connection(streams, conn_id, keys_only), frames, [])
     }
     Error(refusal) -> {
       let error =
         refuse_snapshot(deltas, refusal, "the first join of " <> conn_id)
       let emptied = stream_window.emptied(keys_only)
       let streams = Streams(..streams, session: emptied)
-      #(add_connection(streams, conn_id, emptied), empty_frame, [error])
+      #(add_connection(streams, conn_id, emptied), stream_window.no_frames, [
+        error,
+      ])
     }
   }
 }

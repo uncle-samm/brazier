@@ -10,7 +10,7 @@
 
 ## Current Status
 
-**Active Milestone:** 119 — Web Push (branch `claude/project-thread-pc81pv`); 118 merged into main 2026-11-05, only its night re-baseline is open
+**Active Milestone:** 120 — What Modorra's UI found (branch `claude/project-thread-9gz0ky`); 119 (Web Push) merged into main as #2, its release is 0.2.0 with 120
 **Last Completed:** 117 — Full Review Remediation (merged into main 2026-11-05)
 **Build Status:** GREEN (zero errors, zero warnings) on Gleam 1.19.2
 **Test Status:** GREEN (2496 tests passed, 0 failures; CDP 1033/1033 desktop, 1044/1044 mobile)
@@ -1021,6 +1021,29 @@
 - [x] Docs: `docs/WEB_PUSH.md` (samples compiled), ARCHITECTURE, CHANGELOG
 - [ ] A browser check of the device script in an example app (CDP), after Modorra's browser check of it (apps/ui/test/browser/check.mjs, with a stand-in push service)
 - [ ] Release it on Hex, so Modorra pins a version instead of the commit
+
+### Milestone 120: What Modorra's UI found 🚧
+> From the second review of Brazier as Modorra's UI (Modorra's
+> `modorra-docs/brazier-review-2.md`, 2026-12-01), which Sam asked to build
+> in full: the morph undid the browser's own state on every render (a
+> `<details>` shut every time the page re-rendered, unfocused fields
+> emptied, a script's attribute taken off), plus small API rough edges.
+
+- [x] The morph changes what the view changed and leaves alone what it never rendered (Lustre's and React's rule): per element, the markup it last took (`renderedAttrs`, a WeakMap of old fragment elements, or shallow copies made at insert and at boot) decides which attributes a render may remove; a form control's value is written only when its markup value differs from the one last applied (`renderedForm`), so a field the view never fills is uncontrolled. The server render is recorded at boot, so what the user changed before the first client render stays too. An element other code put in the page has no record and is made to match the markup, then recorded.
+  - Harness: 5 scenarios (attributes kept and removed, an element other code inserted, ignored attributes, form values focused and not, a normalised value written with its acknowledgement). CDP: the dashboard (a render every second) holds a `<details>` open, a typed note and a script's attribute through its ticks; all three checks fail on the old client.
+  - Cost: the rows bench's median morph of 1000 rows went from 10.9 ms to 11.7–13.1 ms in this container (one WeakMap read and write per element per render).
+- [x] A textarea's `value` attribute (which the HTML parser ignores) is written when the textarea is inserted or the client boots, unless the user typed in it: the old morph wrote it on every render. Found by Modorra's browser check (a composer showing a refused message again). Harness scenario; it fails on the client without the fix.
+- [x] Checked against Modorra's UI on this branch, with its workarounds removed: 122 unit tests, and its browser check 4 runs of 4 with the hub at 100 ms (it ran at 500 ms before, since opened `<details>` shut).
+- [x] `attribute.ignore_attributes(names)` (`data-brazier-ignore-attributes`, app API in `render.app_attributes`) and `event.on_toggle`.
+- [x] `brazier.api_routes` and `brazier.head_html` add to what earlier calls gave instead of replacing it (`brazier.first_answer`).
+- [x] `SecurityLimits.listen_address` / `ListenerOptions.address`: parsed with `inet:parse_strict_address` when the listener is built, passed down `brazier_http_listener_sup` to `brazier_http_listen_socket` (`{ip, Address}`, plus `inet6` for an IPv6 address). `listen_address_test`.
+- [x] `window.brazierHooks`: hooks pushed before boot register at boot, a push after boot registers at once; `registerHook` refuses a hook that is not an object of functions.
+- [x] The form-field shadowing issue in `docs/TODO.md` is resolved (read through `Element.prototype`, `bindDomReads`); the harness's fake DOM shadows any member of a form by its controls' names.
+- [x] The rows bench's median morph has a budget (`ROWS_MORPH_BUDGET_US`, 40 ms).
+- [x] `docs/COMPONENTS.md`: splitting a large app by page, three compiled samples.
+- [x] Version 0.2.0 (the morph's change is breaking under 0.x).
+- [ ] Release 0.2.0 on Hex, after the merge.
+- [x] Stream entries over `stream_frame_max_bytes` in one update are split across frames instead of refused (`stream_window.split_frames`), so an app does not cut its own entries to fit. No wire change: the first array rides the update's frame and the rest follow on empty patches at the current revision, which the client takes as acks and applies its entries from (STREAMS.md 6.2). A delta is cut only at a frame's end, deletes before inserts and inserts in ascending `at`, so each part is a valid entry; `reset` is on the first part only. A part that cannot be cut (a header with one key or item) over the bound still refuses the update (`frame_too_large`). Property test: the parts at 140, 220 and 400 bytes, applied in order by the reference client, give the same items as the whole. The first join's refusal over the bound is still there but not reachable from a test any more: its parts are the same as the updates' that were accepted, but for `at` digits.
 
 ### Earlier milestones (1–116)
 Archived verbatim in [docs/archive/PROGRESS.md](archive/PROGRESS.md).

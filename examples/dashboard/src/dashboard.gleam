@@ -124,6 +124,22 @@ pub fn view(model: Model) -> Element(Msg) {
           html.text(int.to_string(model.tick_count)),
         ]),
       ]),
+      // State the browser owns: the page re-renders every second, and the
+      // morph leaves alone what the view never rendered, so this stays open
+      // once opened and the note keeps what was typed in it.
+      html.details([attribute.data("testid", "dash-about")], [
+        html.summary([], [html.text("About these numbers")]),
+        html.p([], [
+          html.text(
+            "Each card is read from the BEAM once a second: processes from erlang:system_info, memory from erlang:memory, uptime from the start of the node.",
+          ),
+        ]),
+      ]),
+      html.input([
+        attribute.data("testid", "dash-note"),
+        attribute.placeholder("A note for yourself (stays in this page)"),
+        attribute.aria("label", "Note"),
+      ]),
       html.div(
         [
           attribute.styles([

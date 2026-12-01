@@ -11,6 +11,9 @@ Auto-refreshing BEAM runtime metrics with sparkline charts, built with
   through a small Erlang FFI module (`src/dashboard_ffi.erl`)
 - SVG sparklines drawn with `brazier/svg`, over a rolling 30-sample history
 - Updates every second
+- What the browser owns survives those renders: the "About these numbers"
+  `<details>` stays open once opened, and the note field keeps what was
+  typed, because the morph leaves alone what the view never rendered
 
 ## Run
 

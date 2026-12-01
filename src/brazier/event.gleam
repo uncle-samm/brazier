@@ -124,6 +124,17 @@ pub fn on_check(msg: fn(Bool) -> msg) -> Attribute(msg) {
   on("change", decode.map(checked(), msg))
 }
 
+/// Whether a `<details>` is open, on `toggle`, which the browser fires
+/// after the user (or a script) opens or shuts it. The event does not
+/// bubble: the handler goes on the `<details>` itself.
+///
+/// The morph leaves `open` alone while the view does not render it, so a
+/// `<details>` stays open across renders without this. Use it when the
+/// model needs to know, or to render `open` from the model.
+pub fn on_toggle(msg: fn(Bool) -> msg) -> Attribute(msg) {
+  on("toggle", decode.map(decode.at(["target", "open"], decode.bool), msg))
+}
+
 /// The form's string fields on `submit`. The browser's default submission
 /// is prevented.
 pub fn on_submit(msg: fn(List(#(String, String))) -> msg) -> Attribute(msg) {

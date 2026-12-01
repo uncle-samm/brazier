@@ -180,14 +180,27 @@ function errorsMatching(text) {
 }
 
 // --- fake DOM ---
+// The fake DOM keeps its state in underscored fields and exposes it through
+// getters and methods on the prototypes, as the DOM does, so the client can
+// read an element through Element.prototype (bindDomReads) and a form's
+// controls can shadow the form's own properties (formShadowing).
 class FakeNode {
   constructor(nodeType) {
-    this.nodeType = nodeType;
-    this.parentNode = null;
+    this._nodeType = nodeType;
+    this._parentNode = null;
+  }
+  get nodeType() {
+    return this._nodeType;
+  }
+  get parentNode() {
+    return this._parentNode;
+  }
+  set parentNode(node) {
+    this._parentNode = node;
   }
   get nextSibling() {
-    if (!this.parentNode) return null;
-    const siblings = this.parentNode.childNodes;
+    if (!this._parentNode) return null;
+    const siblings = this._parentNode._childNodes;
     return siblings[siblings.indexOf(this) + 1] || null;
   }
 }
@@ -205,101 +218,128 @@ class FakeText extends FakeNode {
 // Supports "*", "#id", "tag", "[attr]", '[attr="value"]' and "tag[attr]".
 function matcher(selector) {
   if (selector === "*") return () => true;
-  if (selector.startsWith("#")) return (el) => el.id === selector.slice(1);
-  if (/^[a-z][a-z0-9]*$/.test(selector)) return (el) => el.tagName === selector.toUpperCase();
+  if (selector.startsWith("#")) return (el) => el._attr("id") === selector.slice(1);
+  if (/^[a-z][a-z0-9]*$/.test(selector)) return (el) => el._tagName === selector.toUpperCase();
   const m = /^([a-z]*)\[([^\]="]+)(?:="((?:[^"\\]|\\.)*)")?\]$/.exec(selector);
   if (!m) throw new Error("fake DOM: unsupported selector " + selector);
   const tag = m[1].toUpperCase();
   const value = m[3] === undefined ? undefined : m[3].replace(/\\(.)/g, "$1");
   return (el) =>
-    (tag === "" || el.tagName === tag) &&
-    el.hasAttribute(m[2]) &&
-    (value === undefined || el.getAttribute(m[2]) === value);
+    (tag === "" || el._tagName === tag) &&
+    FakeElement.prototype.hasAttribute.call(el, m[2]) &&
+    (value === undefined || FakeElement.prototype.getAttribute.call(el, m[2]) === value);
 }
 
 // The elements a form exposes as named properties (HTML's "listed" elements).
 const FORM_LISTED_TAGS = new Set(["BUTTON", "FIELDSET", "INPUT", "OBJECT", "OUTPUT", "SELECT", "TEXTAREA"]);
 
-class FakeElement extends FakeNode {
-  constructor(tagName, nodeType = 1) {
-    super(nodeType);
-    this.tagName = tagName.toUpperCase();
-    this.attributes = [];
-    this.childNodes = [];
-  }
-  get firstChild() {
-    return this.childNodes[0] || null;
-  }
-  // As in a browser, a form's control named "id" (or with that id) shadows
-  // the form's own `id` property: form.id is then the control.
-  get id() {
-    if (this.tagName === "FORM") {
-      const named = this.querySelectorAll("*").find(
-        (c) => FORM_LISTED_TAGS.has(c.tagName) && (c.getAttribute("name") === "id" || c.getAttribute("id") === "id"),
+// As in a browser, a form's control named (or with the id) X shadows the
+// form's own property or method X: form.id, form.attributes and
+// form.getAttribute are then the control. Fields starting with "_" are the
+// fake's own state, which no control name reaches.
+const formShadowing = {
+  get(target, prop, receiver) {
+    if (typeof prop === "string" && !prop.startsWith("_")) {
+      const named = FakeElement.prototype.querySelectorAll.call(target, "*").find(
+        (c) => FORM_LISTED_TAGS.has(c._tagName) && (c._attr("name") === prop || c._attr("id") === prop),
       );
       if (named) return named;
     }
-    return this.getAttribute("id") || "";
+    return Reflect.get(target, prop, receiver);
+  },
+};
+
+class FakeElement extends FakeNode {
+  constructor(tagName, nodeType = 1) {
+    super(nodeType);
+    this._tagName = tagName.toUpperCase();
+    this._attributes = [];
+    this._childNodes = [];
+    if (this._tagName === "FORM") return new Proxy(this, formShadowing);
   }
-  getAttribute(name) {
-    const attr = this.attributes.find((a) => a.name === name);
+  get tagName() {
+    return this._tagName;
+  }
+  get attributes() {
+    return this._attributes;
+  }
+  set attributes(list) {
+    this._attributes = list;
+  }
+  get childNodes() {
+    return this._childNodes;
+  }
+  get firstChild() {
+    return this._childNodes[0] || null;
+  }
+  get id() {
+    return this._attr("id") || "";
+  }
+  _attr(name) {
+    const attr = this._attributes.find((a) => a.name === name);
     return attr ? attr.value : null;
   }
+  getAttribute(name) {
+    return this._attr(name);
+  }
   hasAttribute(name) {
-    return this.attributes.some((a) => a.name === name);
+    return this._attributes.some((a) => a.name === name);
   }
   setAttribute(name, value) {
-    const attr = this.attributes.find((a) => a.name === name);
+    const attr = this._attributes.find((a) => a.name === name);
     if (attr) attr.value = String(value);
-    else this.attributes.push({ name, value: String(value) });
+    else this._attributes.push({ name, value: String(value) });
   }
   removeAttribute(name) {
-    this.attributes = this.attributes.filter((a) => a.name !== name);
+    this._attributes = this._attributes.filter((a) => a.name !== name);
   }
   appendChild(child) {
-    return this.insertBefore(child, null);
+    return FakeElement.prototype.insertBefore.call(this, child, null);
   }
   insertBefore(child, ref) {
-    if (child.nodeType === 11) {
-      for (const c of [...child.childNodes]) this.insertBefore(c, ref);
+    if (child._nodeType === 11) {
+      for (const c of [...child._childNodes]) FakeElement.prototype.insertBefore.call(this, c, ref);
       return child;
     }
-    if (child.parentNode) child.parentNode.removeChild(child);
-    const index = ref ? this.childNodes.indexOf(ref) : -1;
+    if (child._parentNode) FakeElement.prototype.removeChild.call(child._parentNode, child);
+    const index = ref ? this._childNodes.indexOf(ref) : -1;
     if (ref && index < 0) throw new Error("fake DOM: insertBefore reference is not a child");
-    if (index < 0) this.childNodes.push(child);
-    else this.childNodes.splice(index, 0, child);
-    child.parentNode = this;
+    if (index < 0) this._childNodes.push(child);
+    else this._childNodes.splice(index, 0, child);
+    child._parentNode = this;
     return child;
   }
   removeChild(child) {
-    const index = this.childNodes.indexOf(child);
+    const index = this._childNodes.indexOf(child);
     if (index < 0) throw new Error("fake DOM: removeChild of a node that is not a child");
-    this.childNodes.splice(index, 1);
-    child.parentNode = null;
+    this._childNodes.splice(index, 1);
+    child._parentNode = null;
     // As in a browser, taking the focused element (or an ancestor of it)
     // out of the document moves focus to the body; insertBefore of an
     // attached node does this too, since it removes the node first.
     const active = globalThis.document && document.activeElement;
-    if (active && (active === child || (child.contains && child.contains(active)))) document.activeElement = null;
+    if (active && (active === child || (child._nodeType === 1 && FakeElement.prototype.contains.call(child, active)))) document.activeElement = null;
     return child;
   }
+  // Node.prototype.cloneNode in a browser: the client calls it on text
+  // nodes too.
   cloneNode(deep) {
-    const copy = new FakeElement(this.tagName, this.nodeType);
-    copy.attributes = this.attributes.map((a) => ({ ...a }));
-    if (deep) for (const c of this.childNodes) copy.appendChild(c.cloneNode(true));
+    if (this._nodeType === 3) return new FakeText(this.textContent);
+    const copy = new FakeElement(this._tagName, this._nodeType);
+    copy._attributes = this._attributes.map((a) => ({ ...a }));
+    if (deep) for (const c of this._childNodes) FakeElement.prototype.appendChild.call(copy, c.cloneNode(true));
     return copy;
   }
   contains(node) {
-    for (let n = node; n; n = n.parentNode) if (n === this) return true;
+    for (let n = node; n; n = n._parentNode) if (n === this) return true;
     return false;
   }
   querySelectorAll(selector) {
     const match = matcher(selector);
     const out = [];
     const walk = (el) => {
-      for (const c of el.childNodes) {
-        if (c.nodeType !== 1) continue;
+      for (const c of el._childNodes) {
+        if (c._nodeType !== 1) continue;
         if (match(c)) out.push(c);
         walk(c);
       }
@@ -312,24 +352,45 @@ class FakeElement extends FakeNode {
   }
   closest(selector) {
     const match = matcher(selector);
-    for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (match(n)) return n;
+    for (let n = this; n && n._nodeType === 1; n = n._parentNode) if (match(n)) return n;
     return null;
   }
   get textContent() {
-    return this.childNodes.map((c) => c.textContent).join("");
+    return this._childNodes.map((c) => c.textContent).join("");
   }
   set textContent(text) {
-    for (const c of this.childNodes) c.parentNode = null;
-    this.childNodes = [];
+    for (const c of this._childNodes) c._parentNode = null;
+    this._childNodes = [];
     if (text !== "") this.appendChild(new FakeText(text));
+  }
+  // A select's options, each selected as its attribute says until a
+  // script or the user picks; the select's value is the first selected
+  // option's, or the first option's, as in a browser.
+  get options() {
+    return this.tagName === "SELECT" ? this.querySelectorAll("option") : undefined;
+  }
+  get selected() {
+    return this._selected !== undefined ? this._selected : this.hasAttribute("selected");
+  }
+  set selected(v) {
+    this._selected = v === true;
   }
   // Like the DOM, the value property follows the attribute until it is set.
   get value() {
+    if (this.tagName === "SELECT") {
+      const options = this.options;
+      const picked = options.find((o) => o.selected) || options[0];
+      return picked ? picked.getAttribute("value") ?? picked.textContent : "";
+    }
     if (this._value !== undefined) return this._value;
     if (this.tagName === "TEXTAREA") return this.textContent;
     return this.getAttribute("value") ?? "";
   }
   set value(v) {
+    if (this.tagName === "SELECT") {
+      for (const o of this.options) o.selected = (o.getAttribute("value") ?? o.textContent) === String(v);
+      return;
+    }
     this._value = String(v);
   }
   get checked() {
@@ -371,21 +432,21 @@ function parseInto(parent, html) {
     end = re.lastIndex;
     const top = stack[stack.length - 1];
     if (m[1]) {
-      if (top.tagName !== m[1].toUpperCase()) throw new Error(`fake DOM: </${m[1]}> closes <${top.tagName}>`);
+      if (top._tagName !== m[1].toUpperCase()) throw new Error(`fake DOM: </${m[1]}> closes <${top._tagName}>`);
       stack.pop();
     } else if (m[2]) {
       const el = new FakeElement(m[2]);
       const attrRe = /([^\s=>/]+)(?:="([^"]*)")?/g;
       let a;
       while ((a = attrRe.exec(m[3]))) el.setAttribute(a[1], decodeEntities(a[2] ?? ""));
-      top.appendChild(el);
+      FakeElement.prototype.appendChild.call(top, el);
       if (!VOID_TAGS.has(m[2].toLowerCase()) && !m[4]) stack.push(el);
     } else {
-      top.appendChild(new FakeText(decodeEntities(m[5])));
+      FakeElement.prototype.appendChild.call(top, new FakeText(decodeEntities(m[5])));
     }
   }
   if (end !== html.length) throw new Error("fake DOM: cannot parse " + JSON.stringify(html.slice(end)));
-  if (stack.length !== 1) throw new Error("fake DOM: unclosed <" + stack[stack.length - 1].tagName + ">");
+  if (stack.length !== 1) throw new Error("fake DOM: unclosed <" + stack[stack.length - 1]._tagName + ">");
 }
 
 function createElement(tag) {
@@ -612,6 +673,8 @@ function freshGlobals(options = {}) {
       setPath(path);
     },
   };
+  // The client binds its element reads to Element.prototype at boot.
+  globalThis.Element = FakeElement;
   globalThis.document = {
     readyState: "complete",
     activeElement: null,
@@ -1883,6 +1946,32 @@ function probeHook(calls) {
   };
 }
 
+scenario("hooks pushed to window.brazierHooks register at boot or at once, in any script order", async () => {
+  const runtime = await loadModule({});
+  const calls = [];
+  // A hook script that ran before the bundle.
+  window.brazierHooks = [["probe", probeHook(calls)]];
+  runtime.start(makeApp({ view: hookView }));
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { items: ["a"], x: 1, extra: false });
+  assert.deepEqual(calls.splice(0), ["mount h1"], "a hook queued before boot mounts on the first render");
+  // A hook script that runs after the bundle pushes the same way.
+  window.brazierHooks.push(["later", probeHook(calls)]);
+  sync(s, 1, { items: ["a"], x: 1, extra: false });
+  assert.deepEqual(calls.splice(0), ["mount late"], "a hook pushed after boot registers at once");
+  assert.throws(() => window.brazierHooks.push(["bad"]), /takes \[name, hook\] pairs/);
+  assert.throws(() => window.brazierHooks.push(["", {}]), /needs a hook name/);
+  assert.throws(() => window.brazierHooks.push(["x", { mount: 1 }]), /mount must be a function/);
+  assert.throws(() => window.brazierClient.registerHook("x", null), /must be an object/);
+});
+
+scenario("a window.brazierHooks that is not an array stops the boot loudly", async () => {
+  const runtime = await loadModule({});
+  window.brazierHooks = { probe: {} };
+  assert.throws(() => runtime.start(makeApp({ view: hookView })), /must be an array of \[name, hook\] pairs/);
+});
+
 scenario("hooks mount, update and unmount only for what a render changed", async () => {
   await loadRuntime({ view: hookView });
   const s = sockets[0];
@@ -2648,6 +2737,233 @@ scenario("a form with a control named id keeps its element across renders, and i
   assert.notEqual(keyed()[2], byId.get("c"), "the second is a new element");
 });
 
+// Controls named after the DOM members the morph and the event dispatch read.
+const SHADOWING_NAMES = [
+  "attributes", "tagName", "nodeType", "firstChild", "nextSibling", "parentNode",
+  "getAttribute", "hasAttribute", "setAttribute", "removeAttribute", "insertBefore",
+  "removeChild", "cloneNode", "querySelectorAll",
+];
+
+scenario("a form whose controls are named after DOM members keeps its element and dispatches its events", async () => {
+  const view = (model) => ({
+    html:
+      `<p>${model.n}</p>` +
+      `<form class="c${model.n}" data-brazier-on-click="1">` +
+      SHADOWING_NAMES.map((name) => `<input name="${name}">`).join("") +
+      `</form>` +
+      (model.second ? `<form data-brazier-key="k"><input name="attributes"></form>` : ""),
+    handlers: [{ name: "click", id: "1", decode: () => ok({ clicked: true }) }],
+  });
+  await loadRuntime({ view });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { n: 0 });
+  const form = el("form");
+  assert.equal(form.attributes, el('[name="attributes"]'), "the fake DOM shadows form.attributes as a browser does");
+  assert.equal(form.getAttribute, el('[name="getAttribute"]'), "and its methods");
+  const typed = el('[name="nextSibling"]');
+  typed.value = "kept";
+  typed.focus();
+  sync(s, 1, { n: 1, second: true });
+  sync(s, 2, { n: 2, second: true });
+  assert.equal(el("form"), form, "the form is the same element across renders");
+  assert.equal(FakeElement.prototype.getAttribute.call(form, "class"), "c2", "and takes the view's attributes");
+  assert.equal(el('[name="nextSibling"]'), typed, "its controls are kept");
+  assert.equal(typed.value, "kept");
+  assert.equal(document.activeElement, typed, "with the focus");
+  assert.equal(root.childNodes.length, 3, "the keyed form is inserted after it");
+  fire(el('[name="tagName"]'), "click");
+  assert.equal(s.events().length, 1, "a click inside the form reaches the form's handler");
+  assert.equal(errorsMatching("").length, 0, "nothing logged an error");
+});
+
+// --- what the view rendered: the morph leaves the rest alone ---
+
+// A page with a <details>, a link a script marks, a text field, a checkbox
+// and a select, none of which the view gives state it does not own, unless
+// model.open, model.q, model.on or model.pick say so. model.n changes the
+// page without touching any of them.
+function ownedView(model) {
+  const open = model.open === true ? " open" : "";
+  const ignore = model.ignore === true ? ' data-brazier-ignore-attributes="open"' : "";
+  const q = model.q === undefined ? "" : ` value="${model.q}"`;
+  const on = model.on === true ? " checked" : "";
+  const pick = (v) => (model.pick === v ? " selected" : "");
+  const form = model.formKey === undefined ? "<form>" : `<form data-brazier-key="${model.formKey}">`;
+  return {
+    html:
+      `<p>${model.n}</p>` +
+      `<details class="ask"${open}${ignore}><summary>Delete</summary><p>Sure?</p></details>` +
+      `<a href="/settings#one" class="rail">One</a>` +
+      form +
+      `<input name="q"${q}>` +
+      `<input type="checkbox" name="on"${on}>` +
+      `<select name="pick"><option value="a"${pick("a")}>a</option><option value="b"${pick("b")}>b</option></select>` +
+      `<textarea name="t"></textarea>` +
+      (model.note === undefined ? "" : `<textarea name="note" value="${model.note}"></textarea>`) +
+      `</form>` +
+      (model.later === true ? `<details class="later"><summary>More</summary></details>` : ""),
+    handlers: [],
+  };
+}
+
+scenario("an attribute the browser or a script added stays across renders; one the view stops rendering goes", async () => {
+  await loadRuntime({ view: ownedView, ssr: ownedView({ n: 0 }).html });
+  const s = sockets[0];
+  s.open();
+  // Opened before the client's first render: the server's markup is what
+  // the view rendered, so the first morph keeps it open too.
+  el("details").setAttribute("open", "");
+  sync(s, 0, { n: 0 });
+  assert.ok(el("details").hasAttribute("open"), "opened before the first render, kept");
+  el("a").setAttribute("aria-current", "location");
+  sync(s, 1, { n: 1 });
+  sync(s, 2, { n: 2 });
+  assert.equal(root.childNodes[0].textContent, "2");
+  assert.ok(el("details").hasAttribute("open"), "the browser's open stays");
+  assert.equal(el("a").getAttribute("aria-current"), "location", "a script's attribute stays");
+  // A rendered attribute that drifted is still put back.
+  el("a").setAttribute("class", "drifted");
+  sync(s, 3, { n: 3 });
+  assert.equal(el("a").getAttribute("class"), "rail");
+  // The view takes the details over: rendering open, then not, closes it.
+  sync(s, 4, { n: 4, open: true });
+  assert.ok(el("details").hasAttribute("open"));
+  sync(s, 5, { n: 5, open: false });
+  assert.ok(!el("details").hasAttribute("open"), "an attribute the view rendered and dropped is removed");
+  // An element inserted by a later render is recorded when it is inserted.
+  sync(s, 6, { n: 6, later: true });
+  el('[class="later"]').setAttribute("open", "");
+  sync(s, 7, { n: 7, later: true });
+  assert.ok(el('[class="later"]').hasAttribute("open"), "an inserted element keeps what the browser added after");
+});
+
+scenario("an element other code put in the page is made to match the markup", async () => {
+  await loadRuntime({ view: (model) => ({ html: `<p>${model.n}</p><span class="a"></span>`, handlers: [] }) });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { n: 0 });
+  // A script replaces the span with its own, which the morph matches.
+  const own = createElement("span");
+  own.setAttribute("class", "a");
+  own.setAttribute("data-script", "1");
+  root.insertBefore(own, root.childNodes[1]);
+  root.removeChild(root.childNodes[2]);
+  sync(s, 1, { n: 1 });
+  assert.equal(root.childNodes[1], own, "the script's element is kept");
+  assert.ok(!own.hasAttribute("data-script"), "with no record it takes the markup's attributes");
+  own.setAttribute("data-script", "2");
+  sync(s, 2, { n: 2 });
+  assert.equal(own.getAttribute("data-script"), "2", "once recorded, what the view never rendered stays");
+});
+
+scenario("ignored attributes are set when the element is inserted and never changed after", async () => {
+  await loadRuntime({ view: ownedView });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { n: 0, open: true, ignore: true, later: false });
+  assert.ok(el("details").hasAttribute("open"), "inserted with its rendered value");
+  el("details").removeAttribute("open");
+  sync(s, 1, { n: 1, open: true, ignore: true });
+  assert.ok(!el("details").hasAttribute("open"), "the user's close stays though the view renders open");
+  el("details").setAttribute("open", "");
+  sync(s, 2, { n: 2, open: false, ignore: true });
+  assert.ok(el("details").hasAttribute("open"), "the user's open stays though the view renders it shut");
+  sync(s, 3, { n: 3, open: true });
+  sync(s, 4, { n: 4, open: false });
+  assert.ok(!el("details").hasAttribute("open"), "without the ignore, the view's markup applies again");
+});
+
+scenario("a textarea's rendered value shows when the client takes over the page and when a render inserts it", async () => {
+  await loadRuntime({ view: ownedView, ssr: ownedView({ n: 0, note: "from the server" }).html });
+  const s = sockets[0];
+  s.open();
+  // The parser gives a textarea its text and ignores a value attribute:
+  // the client writes it when it boots on the server's markup.
+  assert.equal(el('[name="note"]').value, "from the server", "written when the client takes over");
+  sync(s, 0, { n: 0, note: "from the server" });
+  assert.equal(el('[name="note"]').value, "from the server");
+  sync(s, 1, { n: 1 });
+  assert.equal(root.querySelector('[name="note"]'), null);
+  sync(s, 2, { n: 2, note: "again" });
+  assert.equal(el('[name="note"]').value, "again", "written when a render inserts it");
+  el('[name="note"]').value = "typed";
+  sync(s, 3, { n: 3, note: "again" });
+  assert.equal(el('[name="note"]').value, "typed", "then the user's while the view renders the same");
+});
+
+scenario("a form field keeps what the user changed until the view renders another value, focused or not", async () => {
+  await loadRuntime({ view: ownedView, ssr: ownedView({ n: 0 }).html });
+  const s = sockets[0];
+  s.open();
+  const q = el('[name="q"]');
+  const on = el('[name="on"]');
+  const pick = el('[name="pick"]');
+  const t = el('[name="t"]');
+  // Typed before the client's first render.
+  q.value = "early";
+  sync(s, 0, { n: 0 });
+  assert.equal(q.value, "early", "typed before the first render, kept");
+  t.focus();
+  t.value = "typed while focused";
+  sync(s, 1, { n: 1 });
+  assert.equal(t.value, "typed while focused", "a focused field the view gives no value keeps its text");
+  document.activeElement = null;
+  q.value = "typed";
+  on.checked = true;
+  pick.value = "b";
+  sync(s, 2, { n: 2 });
+  sync(s, 3, { n: 3 });
+  assert.equal(root.childNodes[0].textContent, "3");
+  assert.equal(q.value, "typed", "an unfocused field the view gives no value keeps its text");
+  assert.equal(t.value, "typed while focused");
+  assert.equal(on.checked, true, "a checkbox keeps its tick");
+  assert.equal(pick.value, "b", "a select keeps its pick");
+  // The view sets a value: written once, then the user's again.
+  sync(s, 4, { n: 4, q: "from view", on: false, pick: "a" });
+  assert.equal(q.value, "from view");
+  assert.equal(pick.value, "a", "a select is written when its markup changes");
+  pick.value = "b";
+  sync(s, 5, { n: 5, q: "from view", pick: "a" });
+  assert.equal(pick.value, "b", "and keeps the user's pick while its markup stays");
+  q.value = "edited";
+  sync(s, 6, { n: 6, q: "from view" });
+  assert.equal(q.value, "edited", "the same rendered value again does not overwrite the user's");
+  sync(s, 7, { n: 7, q: "" });
+  assert.equal(q.value, "", "another rendered value is written");
+  sync(s, 8, { n: 8, on: true });
+  assert.equal(on.checked, true);
+  on.checked = false;
+  sync(s, 9, { n: 9, on: true });
+  assert.equal(on.checked, false, "an unticked box stays unticked while the view renders the same tick");
+  // A new key makes a new form, with the view's values.
+  q.value = "left over";
+  sync(s, 10, { n: 10, formKey: "f2" });
+  assert.notEqual(el('[name="q"]'), q, "a new key is a new form");
+  assert.equal(el('[name="q"]').value, "", "whose field shows the markup's value");
+});
+
+scenario("a value rendered while a focused field waits for its acknowledgement is written once acknowledged", async () => {
+  const view = (model) => ({
+    html: `<input name="q" value="${model.q}" data-brazier-on-input="0.0">`,
+    handlers: [{ name: "input", id: "0.0", decode: (e) => ok({ q: e.target.value }) }],
+  });
+  await loadRuntime({ view });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { q: "" });
+  const input = el('[name="q"]');
+  input.focus();
+  input.value = "Hel";
+  fire(input, "input");
+  // The server's normalised value arrives before the acknowledgement, and
+  // again with it: the second render still writes it.
+  patch(s, 1, [{ op: "replace", path: "/q", value: "hel" }], 0);
+  assert.equal(input.value, "Hel", "kept while unacknowledged");
+  patch(s, 2, [{ op: "replace", path: "/q", value: "hel" }], 1);
+  assert.equal(input.value, "hel", "written with the acknowledgement");
+});
+
 // --- random morph equivalence ---
 // Seeded random trees of keyed and unkeyed elements, text and hook elements,
 // each render a mutation of the last (reorders, drops, inserts, tag and hook
@@ -3038,6 +3354,26 @@ scenario("a stream delta is applied under every model verdict, a held frame and 
   assert.equal(el("h1").textContent, "1", "predicted");
   patch(h, 1, [{ op: "replace", path: "/count", value: 5 }], 0, [entry({ inserts: [ins("ka", 0, item("A"))] })]);
   assert.deepEqual([el("h1").textContent, ...streamKeys()], ["1", "ka"], "held: the prediction stays, the item is shown");
+});
+
+scenario("an update split across frames: its parts on the frame and on empty patches after it give the whole", async () => {
+  await loadRuntime(streamsApp());
+  const s = sockets[0];
+  s.open();
+  // A join whose reset did not fit one frame: the reset and the first item
+  // on the model_sync, the rest on empty patches at the same revision.
+  sync(s, 0, { count: 0 }, 0, [entry({ reset: true, inserts: [ins("ka", 0, item("A"))] })]);
+  patch(s, 0, [], 0, [entry({ inserts: [ins("kb", 1, item("B"))] })]);
+  patch(s, 0, [], 0, [entry({ inserts: [ins("kc", 2, item("C"))] })]);
+  assert.deepEqual(streamKeys(), ["ka", "kb", "kc"]);
+  // A later update: deletes first, then inserts in ascending order, each
+  // part placed at its index in the whole.
+  patch(s, 1, [{ op: "replace", path: "/count", value: 1 }], 0, [entry({ deletes: ["ka", "kb"] })]);
+  assert.deepEqual([el("h1").textContent, ...streamKeys()], ["1", "kc"], "the model and the first part");
+  patch(s, 1, [], 0, [entry({ inserts: [ins("kd", 0, item("D"))] })]);
+  patch(s, 1, [], 0, [entry({ inserts: [ins("ke", 2, item("E"))] })]);
+  assert.deepEqual(streamTexts(), ["D", "C", "E"]);
+  assert.equal(errorsMatching("Stream fault").length, 0);
 });
 
 scenario("an update in place keeps the item's node, and a move restores it with focus", async () => {

@@ -732,12 +732,12 @@ pub fn is_valid_attribute_name(name: String) -> Bool {
 pub const reserved_prefix = "data-brazier-"
 
 /// The `data-brazier-*` names that are app API, which the name policy
-/// allows: `attribute.hook`, `attribute.watch`, `attribute.ignore_updates`
-/// and the link attribute that opts out of client navigation
-/// (docs/ROUTING.md). Lowercase.
+/// allows: `attribute.hook`, `attribute.watch`, `attribute.ignore_updates`,
+/// `attribute.ignore_attributes` and the link attribute that opts out of
+/// client navigation (docs/ROUTING.md). Lowercase.
 pub const app_attributes = [
   "data-brazier-external", "data-brazier-hook", "data-brazier-hook-watch",
-  "data-brazier-preserve-children",
+  "data-brazier-preserve-children", "data-brazier-ignore-attributes",
 ]
 
 /// The attribute that marks a stream's container. Only the render of a

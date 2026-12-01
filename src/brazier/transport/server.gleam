@@ -67,6 +67,7 @@ import gleam/int
 import gleam/option.{type Option}
 import gleam/otp/actor
 import gleam/otp/supervision
+import gleam/string
 
 /// Connection type — used as the body parameter for gleam_http Request.
 /// Carries the socket reference so handlers can read the request body.
@@ -258,6 +259,10 @@ pub type ListenerOptions {
     /// How long a stopping listener waits for its connections to finish
     /// before killing them, in milliseconds. `0` kills them at once.
     drain_timeout_ms: Int,
+    /// The local address to listen on, such as `"127.0.0.1"` or `"::1"`.
+    /// `None` listens on every interface (and IPv4 only, as before). An
+    /// address that does not parse is refused before anything starts.
+    address: Option(String),
   )
 }
 
@@ -272,6 +277,7 @@ pub fn default_listener_options(port: Int) -> ListenerOptions {
     trusted_proxies: [],
     send_timeout_ms: 30_000,
     drain_timeout_ms: 5000,
+    address: option.None,
   )
 }
 
@@ -560,11 +566,13 @@ fn build(
 ) -> Result(#(ConnsName, fn() -> Result(process.Pid, String)), String) {
   use Nil <- result_try(validate_options(options))
   use trusted <- result_try(ip.parse_proxy_networks(options.trusted_proxies))
+  use address <- result_try(listen_address(options.address))
   let name = ffi_conns_new_name()
   let start_tree = fn() {
     ffi_listener_start_link(
       name,
       options.port,
+      address,
       handler,
       options.max_connections,
       options.max_connections_per_ip,
@@ -577,6 +585,33 @@ fn build(
   }
   Ok(#(name, start_tree))
 }
+
+/// A parsed listen address: every interface, or one address.
+type ListenAddress
+
+/// The address the listen socket binds, parsed with OTP's strict parser
+/// (`inet:parse_strict_address`): a dotted IPv4 or an IPv6 address, never a
+/// host name, so the bind cannot depend on DNS.
+fn listen_address(address: Option(String)) -> Result(ListenAddress, String) {
+  case address {
+    option.None -> Ok(ffi_any_address())
+    option.Some(text) ->
+      case ffi_parse_address(text) {
+        Ok(parsed) -> Ok(parsed)
+        Error(Nil) ->
+          Error(
+            "address must be an IPv4 or IPv6 address such as 127.0.0.1 or ::1, got "
+            <> string.inspect(text),
+          )
+      }
+  }
+}
+
+@external(erlang, "brazier_http_listen_socket", "any_address")
+fn ffi_any_address() -> ListenAddress
+
+@external(erlang, "brazier_http_listen_socket", "parse_address")
+fn ffi_parse_address(text: String) -> Result(ListenAddress, Nil)
 
 /// Largest receive timeout (2^32 - 1 ms).
 const max_drain_timeout_ms = 4_294_967_295
@@ -627,6 +662,7 @@ fn ffi_conns_new_name() -> ConnsName
 fn ffi_listener_start_link(
   name: ConnsName,
   port: Int,
+  address: ListenAddress,
   handler: fn(Socket) -> Nil,
   max_connections: Int,
   max_connections_per_ip: Int,

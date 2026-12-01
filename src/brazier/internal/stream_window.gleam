@@ -106,7 +106,11 @@ pub type OpRefusal {
 pub type UpdateRefusal {
   /// The update carries more ops than `ops_max_per_update`.
   TooManyOps(count: Int, max: Int)
-  /// The update's encoded deltas are larger than `frame_max_bytes`.
+  /// One part of a delta that cannot be split further (its header with
+  /// one key or one item, or a `reset` with nothing) is larger than
+  /// `frame_max_bytes` on its own. Deltas larger than that are split
+  /// across frames (`split_frames`), so this needs a frame bound smaller
+  /// than an item.
   FrameTooLarge(bytes: Int, max: Int)
 }
 
@@ -153,8 +157,9 @@ pub type Applied {
     refused: List(OpRefusal),
     /// The deletes of keys not in their window, in order.
     unknown_deletes: List(UnknownDelete),
-    /// The encoded `streams` array: `encode_deltas` of the changes.
-    streams_json: String,
+    /// The encoded `streams` arrays of the changes, each within
+    /// `frame_max_bytes`: `split_frames` of their deltas.
+    frames: Frames,
   )
 }
 
@@ -275,15 +280,15 @@ pub fn apply_update(
         )
       let changes = list.reverse(changes)
       let deltas = list.map(changes, fn(change) { change.delta })
-      case check_frame(deltas, limits) {
+      case split_frames(deltas, limits) {
         Error(refusal) -> Error(refusal)
-        Ok(streams_json) ->
+        Ok(frames) ->
           Ok(Applied(
             windows: Windows(..windows, streams: streams),
             changes: changes,
             refused: list.reverse(state.refused),
             unknown_deletes: list.reverse(state.unknown_deletes),
-            streams_json: streams_json,
+            frames: frames,
           ))
       }
     }
@@ -320,17 +325,225 @@ pub fn snapshot(
   }
 }
 
-/// The encoded `streams` array of `deltas`, or `FrameTooLarge` when it is
+/// The `streams` arrays one update sends, in the order they are sent: the
+/// first rides the update's own frame, and each of `rest` an empty patch
+/// sent right after it. `rest` is empty unless the update's entries are
 /// over `frame_max_bytes`.
-pub fn check_frame(
+pub type Frames {
+  Frames(first: String, rest: List(String))
+}
+
+/// The frames of an update that changes no stream.
+pub const no_frames = Frames(first: "[]", rest: [])
+
+/// Every `streams` array of `frames`, in order.
+pub fn frames_to_list(frames: Frames) -> List(String) {
+  [frames.first, ..frames.rest]
+}
+
+/// `deltas` encoded as `streams` arrays of at most `frame_max_bytes` each,
+/// in order (design 7.4, corrected: an update over the bound is split, not
+/// refused).
+///
+/// The deltas are packed into one array while they fit. A delta that does
+/// not fit in what is left is cut into parts at a frame's end: the first
+/// part carries the delta's `reset`, the later ones `reset: false`; every
+/// delete is in a part before every insert, and the inserts stay in
+/// ascending `at`. A client that applies the parts in order applies each
+/// delete and each insert at the index it would have in the whole delta:
+/// when an insert is applied, every key that ends before it is already in
+/// place. Each part is a valid entry on its own: its store never holds
+/// more than the limit, since it holds at most what the whole delta ends
+/// with. A key deleted and inserted again in one delta whose delete and
+/// insert land in different parts is a new element in the client (its
+/// stash lives for one entry only).
+///
+/// `FrameTooLarge` only when one part that cannot be cut further is over
+/// the bound on its own.
+pub fn split_frames(
   deltas: List(Delta),
   limits: Limits,
-) -> Result(String, UpdateRefusal) {
-  let text = encode_deltas(deltas)
-  let bytes = string.byte_size(text)
-  case bytes > limits.frame_max_bytes {
-    True -> Error(FrameTooLarge(bytes: bytes, max: limits.frame_max_bytes))
-    False -> Ok(text)
+) -> Result(Frames, UpdateRefusal) {
+  let max = limits.frame_max_bytes
+  // Invariant: `assert_limits` checked this; an empty array always fits.
+  let assert True = max >= 2
+    as "brazier/internal/stream_window: frame_max_bytes is below an empty streams array"
+  case
+    list.try_fold(deltas, empty_packer, fn(packer, delta) {
+      pack_delta(packer, delta, True, delta_atoms(delta), max)
+    })
+  {
+    Error(refusal) -> Error(refusal)
+    Ok(packer) ->
+      case list.reverse(close_frame(packer).done) {
+        [] -> Ok(no_frames)
+        [first, ..rest] -> Ok(Frames(first: first, rest: rest))
+      }
+  }
+}
+
+/// What `split_frames` has packed so far: the arrays it closed (newest
+/// first), the entries of the array it is filling (newest first), and that
+/// array's size in bytes with its brackets and commas.
+type Packer {
+  Packer(done: List(String), pieces: List(String), bytes: Int)
+}
+
+const empty_packer = Packer(done: [], pieces: [], bytes: 2)
+
+/// One delete key or one insert of a delta, encoded.
+type Atom {
+  DeleteAtom(json: String)
+  InsertAtom(json: String)
+}
+
+/// A part of a delta being filled: its deletes and inserts (newest
+/// first), how many atoms it holds, and its encoded size.
+type Piece {
+  Piece(
+    delta: Delta,
+    reset: Bool,
+    deletes: List(String),
+    inserts: List(String),
+    atoms: Int,
+    bytes: Int,
+  )
+}
+
+fn delta_atoms(delta: Delta) -> List(Atom) {
+  list.append(
+    list.map(delta.deletes, fn(key) { DeleteAtom(json_string(key)) }),
+    list.map(delta.inserts, fn(insert) { InsertAtom(encode_insert(insert)) }),
+  )
+}
+
+/// Pack the `atoms` left of `delta` into the packer's arrays, opening new
+/// ones as each fills. `first` is whether no part of `delta` is packed yet.
+fn pack_delta(
+  packer: Packer,
+  delta: Delta,
+  first: Bool,
+  atoms: List(Atom),
+  max: Int,
+) -> Result(Packer, UpdateRefusal) {
+  let room = max - packer.bytes - separator(packer)
+  let #(piece, left) = fill_piece(empty_piece(delta, first), atoms, room)
+  case piece.atoms, left {
+    // A delta with nothing to delete or insert (a reset that empties its
+    // stream): its one part is its header.
+    0, [] ->
+      case piece.bytes <= room, packer.pieces {
+        True, _ -> Ok(add_piece(packer, piece))
+        False, [_, ..] -> pack_delta(close_frame(packer), delta, first, [], max)
+        False, [] -> Error(FrameTooLarge(bytes: piece.bytes + 2, max: max))
+      }
+    0, [atom, ..] ->
+      case packer.pieces {
+        [_, ..] -> pack_delta(close_frame(packer), delta, first, atoms, max)
+        [] ->
+          Error(FrameTooLarge(bytes: add_atom(piece, atom).bytes + 2, max: max))
+      }
+    _, [] -> Ok(add_piece(packer, piece))
+    _, _ ->
+      pack_delta(close_frame(add_piece(packer, piece)), delta, False, left, max)
+  }
+}
+
+/// Add atoms to `piece`, in order, while it stays within `room` bytes.
+/// Returns the piece and the atoms that did not fit.
+fn fill_piece(
+  piece: Piece,
+  atoms: List(Atom),
+  room: Int,
+) -> #(Piece, List(Atom)) {
+  case atoms {
+    [] -> #(piece, [])
+    [atom, ..rest] -> {
+      let grown = add_atom(piece, atom)
+      case grown.bytes <= room {
+        True -> fill_piece(grown, rest, room)
+        False -> #(piece, atoms)
+      }
+    }
+  }
+}
+
+fn empty_piece(delta: Delta, first: Bool) -> Piece {
+  let reset = first && delta.reset
+  Piece(
+    delta: delta,
+    reset: reset,
+    deletes: [],
+    inserts: [],
+    atoms: 0,
+    bytes: string.byte_size(encode_piece(delta, reset, [], [])),
+  )
+}
+
+fn add_atom(piece: Piece, atom: Atom) -> Piece {
+  case atom {
+    DeleteAtom(json) ->
+      Piece(
+        ..piece,
+        deletes: [json, ..piece.deletes],
+        atoms: piece.atoms + 1,
+        bytes: piece.bytes
+          + string.byte_size(json)
+          + list_separator(piece.deletes),
+      )
+    InsertAtom(json) ->
+      Piece(
+        ..piece,
+        inserts: [json, ..piece.inserts],
+        atoms: piece.atoms + 1,
+        bytes: piece.bytes
+          + string.byte_size(json)
+          + list_separator(piece.inserts),
+      )
+  }
+}
+
+fn list_separator(items: List(String)) -> Int {
+  case items {
+    [] -> 0
+    _ -> 1
+  }
+}
+
+fn separator(packer: Packer) -> Int {
+  list_separator(packer.pieces)
+}
+
+fn add_piece(packer: Packer, piece: Piece) -> Packer {
+  let json =
+    encode_piece(
+      piece.delta,
+      piece.reset,
+      list.reverse(piece.deletes),
+      list.reverse(piece.inserts),
+    )
+  // Invariant: `add_atom` counts the bytes `encode_piece` writes.
+  let assert True = string.byte_size(json) == piece.bytes
+    as "brazier/internal/stream_window: a stream entry part's size was miscounted"
+  Packer(
+    ..packer,
+    pieces: [json, ..packer.pieces],
+    bytes: packer.bytes + separator(packer) + piece.bytes,
+  )
+}
+
+fn close_frame(packer: Packer) -> Packer {
+  case packer.pieces {
+    [] -> packer
+    pieces ->
+      Packer(
+        done: [
+          "[" <> string.join(list.reverse(pieces), ",") <> "]",
+          ..packer.done
+        ],
+        pieces: [],
+        bytes: 2,
+      )
   }
 }
 
@@ -343,16 +556,32 @@ pub fn encode_deltas(deltas: List(Delta)) -> String {
 /// One wire entry:
 /// `{"name":..,"keep":..,"limit":..,"reset":..,"deletes":[..],"inserts":[{"key":..,"at":..,"item":..}]}`.
 pub fn encode_delta(delta: Delta) -> String {
-  let inserts =
-    list.map(delta.inserts, fn(insert) {
-      "{\"key\":"
-      <> json_string(insert.key)
-      <> ",\"at\":"
-      <> int.to_string(insert.at)
-      <> ",\"item\":"
-      <> insert.json
-      <> "}"
-    })
+  encode_piece(
+    delta,
+    delta.reset,
+    list.map(delta.deletes, json_string),
+    list.map(delta.inserts, encode_insert),
+  )
+}
+
+fn encode_insert(insert: DeltaInsert) -> String {
+  "{\"key\":"
+  <> json_string(insert.key)
+  <> ",\"at\":"
+  <> int.to_string(insert.at)
+  <> ",\"item\":"
+  <> insert.json
+  <> "}"
+}
+
+/// A wire entry of `delta`'s name and limit with `reset` and the encoded
+/// `deletes` and `inserts` given.
+fn encode_piece(
+  delta: Delta,
+  reset: Bool,
+  deletes: List(String),
+  inserts: List(String),
+) -> String {
   "{\"name\":"
   <> json_string(delta.name)
   <> ",\"keep\":"
@@ -360,9 +589,9 @@ pub fn encode_delta(delta: Delta) -> String {
   <> ",\"limit\":"
   <> int.to_string(delta.limit.count)
   <> ",\"reset\":"
-  <> bool_text(delta.reset)
+  <> bool_text(reset)
   <> ",\"deletes\":["
-  <> string.join(list.map(delta.deletes, json_string), ",")
+  <> string.join(deletes, ",")
   <> "],\"inserts\":["
   <> string.join(inserts, ",")
   <> "]}"
@@ -433,7 +662,7 @@ pub fn describe_update_refusal(refusal: UpdateRefusal) -> String {
       <> " stream ops, over the limit of "
       <> int.to_string(max)
     FrameTooLarge(bytes, max) ->
-      "the update's stream entries are "
+      "one part of a stream entry that cannot be split (its header with one key or item) makes a frame of "
       <> int.to_string(bytes)
       <> " bytes, over the frame limit of "
       <> int.to_string(max)

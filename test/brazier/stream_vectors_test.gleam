@@ -264,7 +264,7 @@ pub fn server_entries_never_fault_test() {
         limits,
       )
     let assert Ok(entries) =
-      json.parse(applied.streams_json, decode.dynamic)
+      json.parse(single_frame(applied), decode.dynamic)
       |> fn(parsed) {
         let assert Ok(value) = parsed as vector.name
         stream_reference.decode_streams(value)
@@ -278,4 +278,11 @@ pub fn server_entries_never_fault_test() {
       })
     let assert True = after.items == vector.after as vector.name
   })
+}
+
+/// The one `streams` array of `applied`: within the default bounds.
+fn single_frame(applied: stream_window.Applied) -> String {
+  let assert stream_window.Frames(first:, rest: []) = applied.frames
+    as "the entries fit one frame"
+  first
 }
