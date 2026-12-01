@@ -591,7 +591,7 @@ the largest limit the wire and the browser client accept.
 | `stream_key_max_bytes` | 256 | The op is refused (`key_too_large`); an empty key is refused too (`key_empty`) |
 | `stream_item_max_bytes` | 65536 | The op is refused (`item_too_large`) |
 | `stream_ops_max_per_update` | 1000 | Every stream op of the update is refused (`too_many_ops`) |
-| `stream_frame_max_bytes` | 1048576 | Every stream op of the update is refused (`frame_too_large`) |
+| `stream_frame_max_bytes` | 1048576 | The update's entries are split across frames; only one key or item that does not fit a frame with its entry's header has every stream op of the update refused (`frame_too_large`) |
 
 A refused op is not applied, so the server's windows still match what each
 client holds. The runtime logs it at error with the stream, the size and

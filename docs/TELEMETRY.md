@@ -273,7 +273,8 @@ Notes on individual events:
   `limit_out_of_range`, `key_empty`, `key_too_large`, `item_too_large`, or,
   for a whole update, `too_many_ops` or `frame_too_large`. `bytes` is what
   the reason measured: the refused items' size for `item_too_large`, the
-  keys' size for `key_too_large`, the entries' size for `frame_too_large`,
+  keys' size for `key_too_large`, the frame one unsplittable part of an
+  entry would make for `frame_too_large`,
   and 0 otherwise. The bounds are `SecurityLimits` fields (see
   [SECURITY.md](SECURITY.md#stream-bounds)). Neither stream event carries
   a key or an item: a key can identify a user (see Privacy).

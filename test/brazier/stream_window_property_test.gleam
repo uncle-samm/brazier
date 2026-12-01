@@ -15,6 +15,7 @@ import gleam/int
 import gleam/json
 import gleam/list
 import gleam/set
+import gleam/string
 
 const seeds = 300
 
@@ -203,7 +204,7 @@ fn check_update(
     as "unknown deletes match the model"
   // Decode the wire text the client would receive.
   let assert Ok(entries) =
-    json.parse(applied.streams_json, decode.dynamic)
+    json.parse(single_frame(applied), decode.dynamic)
     |> result_or_crash
     |> stream_reference.decode_streams
   let by_name =
@@ -213,6 +214,12 @@ fn check_update(
       dict.insert(by_name, entry.name, entry)
     })
   let touched = touched_keys(ops)
+  // The same deltas cut to frames this small (a header and an item or
+  // two each) give the client the same items, frame after frame.
+  let deltas = list.map(applied.changes, fn(change) { change.delta })
+  list.each([140, 220, 400], fn(max) {
+    check_split(deltas, max, tracks, models)
+  })
   let tracks =
     dict.map_values(tracks, fn(name, track) {
       let assert Ok(model) = dict.get(models, name)
@@ -241,6 +248,49 @@ fn check_update(
       Track(model: model, store: store)
     })
   #(applied.windows, tracks)
+}
+
+/// `deltas` split at `max` bytes a frame: every frame is within it, and the
+/// client applying every entry of every frame in order, from the stores of
+/// `tracks`, ends with the items of `models`.
+fn check_split(
+  deltas: List(stream_window.Delta),
+  max: Int,
+  tracks: Dict(String, Track),
+  models: Dict(String, Model),
+) -> Nil {
+  let limits =
+    stream_window.Limits(..stream_window.default_limits(), frame_max_bytes: max)
+  let assert Ok(frames) = stream_window.split_frames(deltas, limits)
+    as "every part fits a frame this large"
+  let stores =
+    list.fold(
+      stream_window.frames_to_list(frames),
+      dict.map_values(tracks, fn(_, track) { track.store }),
+      fn(stores, text) {
+        let assert True = string.byte_size(text) <= max
+          as "every frame is within the bound"
+        let assert Ok(entries) =
+          json.parse(text, decode.dynamic)
+          |> result_or_crash
+          |> stream_reference.decode_streams
+        let names = list.map(entries, fn(entry) { entry.name })
+        let assert True = list.length(list.unique(names)) == list.length(names)
+          as "at most one part of a stream per frame"
+        list.fold(entries, stores, fn(stores, entry) {
+          let assert Ok(store) = dict.get(stores, entry.name)
+          let assert Ok(store) = stream_reference.apply_entry(store, entry)
+            as "each part applies without a fault"
+          dict.insert(stores, entry.name, store)
+        })
+      },
+    )
+  dict.each(models, fn(name, model) {
+    let assert Ok(store) = dict.get(stores, name)
+    let assert True = store.items == model.items
+      as "the parts in order give the items of the whole"
+    Nil
+  })
 }
 
 /// A key the client held, that stays and was not inserted again, is never
@@ -304,4 +354,11 @@ fn window_keys(windows: Windows, name: String) -> List(String) {
 fn result_or_crash(parsed: Result(Dynamic, json.DecodeError)) -> Dynamic {
   let assert Ok(value) = parsed as "the streams text is JSON"
   value
+}
+
+/// The one `streams` array of `applied`: within the default bounds.
+fn single_frame(applied: stream_window.Applied) -> String {
+  let assert stream_window.Frames(first:, rest: []) = applied.frames
+    as "the entries fit one frame"
+  first
 }

@@ -3356,6 +3356,26 @@ scenario("a stream delta is applied under every model verdict, a held frame and 
   assert.deepEqual([el("h1").textContent, ...streamKeys()], ["1", "ka"], "held: the prediction stays, the item is shown");
 });
 
+scenario("an update split across frames: its parts on the frame and on empty patches after it give the whole", async () => {
+  await loadRuntime(streamsApp());
+  const s = sockets[0];
+  s.open();
+  // A join whose reset did not fit one frame: the reset and the first item
+  // on the model_sync, the rest on empty patches at the same revision.
+  sync(s, 0, { count: 0 }, 0, [entry({ reset: true, inserts: [ins("ka", 0, item("A"))] })]);
+  patch(s, 0, [], 0, [entry({ inserts: [ins("kb", 1, item("B"))] })]);
+  patch(s, 0, [], 0, [entry({ inserts: [ins("kc", 2, item("C"))] })]);
+  assert.deepEqual(streamKeys(), ["ka", "kb", "kc"]);
+  // A later update: deletes first, then inserts in ascending order, each
+  // part placed at its index in the whole.
+  patch(s, 1, [{ op: "replace", path: "/count", value: 1 }], 0, [entry({ deletes: ["ka", "kb"] })]);
+  assert.deepEqual([el("h1").textContent, ...streamKeys()], ["1", "kc"], "the model and the first part");
+  patch(s, 1, [], 0, [entry({ inserts: [ins("kd", 0, item("D"))] })]);
+  patch(s, 1, [], 0, [entry({ inserts: [ins("ke", 2, item("E"))] })]);
+  assert.deepEqual(streamTexts(), ["D", "C", "E"]);
+  assert.equal(errorsMatching("Stream fault").length, 0);
+});
+
 scenario("an update in place keeps the item's node, and a move restores it with focus", async () => {
   await loadRuntime(streamsApp());
   const s = sockets[0];

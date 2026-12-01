@@ -23,6 +23,16 @@ which publishes to Hex after the `hex` environment is approved.
 
 ## [Unreleased]
 
+### Changed
+
+- Stream entries over `stream_frame_max_bytes` in one update are split
+  across frames instead of refused: the first array rides the update's
+  frame and the rest follow at once on empty patches. An app no longer
+  cuts its items or its pages of items to fit 1 MB; each item is still at
+  most `stream_item_max_bytes`. Only a key or an item that does not fit a
+  frame with its entry's header refuses the update (`frame_too_large`).
+  No wire change.
+
 ## [0.2.0] - 2026-12-01
 
 ### Changed (breaking)

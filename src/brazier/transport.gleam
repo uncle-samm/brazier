@@ -334,8 +334,10 @@ pub type SecurityLimits {
     /// refused (`too_many_ops`); its model part is still sent. Default: 1000.
     stream_ops_max_per_update: Int,
     /// The largest `streams` array of one frame, in bytes. An update whose
-    /// entries are larger has every stream op refused (`frame_too_large`).
-    /// Default: 1048576 (1MB).
+    /// entries are larger is split across frames: the first rides the
+    /// update's frame and the rest follow on empty patches. Only a key or
+    /// an item that does not fit a frame with its entry's header has every
+    /// stream op refused (`frame_too_large`). Default: 1048576 (1MB).
     stream_frame_max_bytes: Int,
     /// The longest stream key, in bytes. An op with a longer key is refused
     /// (`key_too_large`). Default: 256.

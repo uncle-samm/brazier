@@ -324,7 +324,9 @@ belongs to the session, not to a route.
 | A reserved `data-brazier-*` attribute name known only when the view runs | attribute constructor, render | Crash with a message |
 | A bad name, or a limit below 1 | `stream.new` | Crash with a message |
 | An empty key, a key over 256 bytes, an item over 64 KB, a limit over `stream_max_limit`, a name the build did not declare, a second limit for one name | runtime | That op is refused |
-| Over 1000 ops in one update, or over 1 MB of stream entries in one frame | runtime | Every stream op of the update is refused; the model part is sent |
+| Over 1000 ops in one update | runtime | Every stream op of the update is refused; the model part is sent |
+| Over 1 MB of stream entries in one update | runtime | Split across frames: the first rides the update's frame, the rest follow at once on empty patches, so the browser holds a part of the change for a moment |
+| One item with its entry's header over 1 MB (only with a `stream_frame_max_bytes` below `stream_item_max_bytes`) | runtime | Every stream op of the update is refused; the model part is sent |
 | A delete of a key not in the stream | runtime | Warning, nothing sent |
 | An item that does not decode or render | SSR | The render crashes (500) |
 | A frame that does not fit the browser's stores, or an item that does not decode or render there | browser | Stream fault |

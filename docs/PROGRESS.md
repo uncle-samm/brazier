@@ -1043,7 +1043,7 @@
 - [x] `docs/COMPONENTS.md`: splitting a large app by page, three compiled samples.
 - [x] Version 0.2.0 (the morph's change is breaking under 0.x).
 - [ ] Release 0.2.0 on Hex, after the merge.
-- [ ] Stream ops over `stream_frame_max_bytes` in one update are split across frames instead of refused (a new `streams` frame on the wire), so an app does not cut its own entries to fit: its own pull request, after the release.
+- [x] Stream entries over `stream_frame_max_bytes` in one update are split across frames instead of refused (`stream_window.split_frames`), so an app does not cut its own entries to fit. No wire change: the first array rides the update's frame and the rest follow on empty patches at the current revision, which the client takes as acks and applies its entries from (STREAMS.md 6.2). A delta is cut only at a frame's end, deletes before inserts and inserts in ascending `at`, so each part is a valid entry; `reset` is on the first part only. A part that cannot be cut (a header with one key or item) over the bound still refuses the update (`frame_too_large`). Property test: the parts at 140, 220 and 400 bytes, applied in order by the reference client, give the same items as the whole. The first join's refusal over the bound is still there but not reachable from a test any more: its parts are the same as the updates' that were accepted, but for `at` digits.
 
 ### Earlier milestones (1–116)
 Archived verbatim in [docs/archive/PROGRESS.md](archive/PROGRESS.md).

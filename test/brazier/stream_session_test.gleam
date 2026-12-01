@@ -30,7 +30,11 @@ fn unique_name(label: String) -> String {
 }
 
 /// One or two one-key inserts fit in a frame; three do not.
+/// Takes a header with one item or two, not three.
 const frame_bound = 170
+
+/// Below a header with one item.
+const part_bound = 60
 
 fn last(count: Int) -> Limit {
   stream_op.Limit(keep: stream_op.Last, count: count)
@@ -72,6 +76,13 @@ fn connection_keys(streams: Streams, conn_id: String, name: String) {
 }
 
 /// One frame's entries as `#(name, reset, deletes, inserts as #(key, at))`.
+/// The one `streams` array of `frames`: the update was within the bound.
+fn only(frames: stream_window.Frames) -> String {
+  let assert stream_window.Frames(first:, rest: []) = frames
+    as "the entries fit one frame"
+  first
+}
+
 fn entries(
   frame: String,
 ) -> List(#(String, Bool, List(String), List(#(String, Int)))) {
@@ -155,7 +166,8 @@ pub fn first_join_sends_the_items_filled_before_it_test() {
   let #(#(streams, frame, errors), events) =
     with_stream_events(name, fn() { stream_session.join(update.streams, "c1") })
   let assert [] = errors
-  let assert [#(got_name, True, [], [#("a", 0), #("b", 1)])] = entries(frame)
+  let assert [#(got_name, True, [], [#("a", 0), #("b", 1)])] =
+    entries(only(frame))
   assert got_name == name
   // The items were sent once; the session keeps keys only from now on.
   let assert ["a", "b"] = connection_keys(streams, "c1", name)
@@ -164,13 +176,13 @@ pub fn first_join_sends_the_items_filled_before_it_test() {
   let assert Ok(2) = telemetry.int(delta, "inserts")
   let assert Ok("c1") = telemetry.string(delta, "connection_id")
   let assert Ok(bytes) = telemetry.int(delta, "bytes")
-  assert bytes == string.byte_size(frame) - 2
+  assert bytes == string.byte_size(only(frame)) - 2
 }
 
 pub fn first_join_with_no_item_sends_an_empty_array_test() {
   let name = unique_name("log")
   let #(_streams, frame, errors) = stream_session.join(new([name]), "c1")
-  let assert "[]" = frame
+  let assert True = frame == stream_window.no_frames
   let assert [] = errors
 }
 
@@ -180,7 +192,7 @@ pub fn a_later_connection_starts_empty_test() {
     stream_session.apply(new([name]), [insert(name, "a")], [], "init")
   let #(streams, _, _) = stream_session.join(update.streams, "c1")
   let #(streams, frame, errors) = stream_session.join(streams, "c2")
-  let assert "[]" = frame
+  let assert True = frame == stream_window.no_frames
   let assert [] = errors
   let assert Error(Nil) = stream_session.connection_keys(streams, "c2", name)
   // An insert lands at c2's own index; a delete of a key c2 was never sent
@@ -360,10 +372,45 @@ pub fn too_many_ops_refuse_the_whole_update_test() {
     stream_session.connection_keys(update.streams, "c1", name)
 }
 
-pub fn a_frame_over_the_bound_refuses_the_whole_update_test() {
+pub fn an_update_over_the_frame_bound_is_split_across_frames_test() {
   let name = unique_name("log")
   let limits =
     stream_window.Limits(..small_limits(), frame_max_bytes: frame_bound)
+  let #(streams, _, _) =
+    stream_session.join(stream_session.new([name], limits), "c1")
+  let update =
+    stream_session.apply(
+      streams,
+      [insert(name, "a"), insert(name, "b"), insert(name, "c")],
+      ["c1"],
+      "Fill",
+    )
+  let assert [] = update.errors
+  let first = stream_session.frame(update, "c1")
+  let rest = stream_session.rest(update, "c1")
+  let assert [_, ..] = rest
+  let frames = [first, ..rest]
+  let assert True =
+    list.all(frames, fn(frame) { string.byte_size(frame) <= frame_bound })
+  // Every part continues the last: no reset, no delete, the inserts in
+  // order at their final indexes.
+  let inserts =
+    list.flat_map(frames, fn(frame) {
+      list.flat_map(entries(frame), fn(entry) {
+        let assert #(_, False, [], inserts) = entry
+        inserts
+      })
+    })
+  let assert [#("a", 0), #("b", 1), #("c", 2)] = inserts
+  let assert Ok(["a", "b", "c"]) =
+    stream_session.session_keys(update.streams, name)
+  let assert ["a", "b", "c"] = connection_keys(update.streams, "c1", name)
+}
+
+pub fn a_part_over_the_frame_bound_refuses_the_whole_update_test() {
+  let name = unique_name("log")
+  let limits =
+    stream_window.Limits(..small_limits(), frame_max_bytes: part_bound)
   let #(streams, _, _) =
     stream_session.join(stream_session.new([name], limits), "c1")
   let #(update, events) =
@@ -379,17 +426,16 @@ pub fn a_frame_over_the_bound_refuses_the_whole_update_test() {
   let assert True =
     string.starts_with(reason, "Refused every stream op of the update: ")
   let assert [#("frame_too_large", 3, bytes)] = refused(events)
-  let assert True = bytes > frame_bound
+  let assert True = bytes > part_bound
   let assert False = stream_session.has_entries(update)
   let assert Error(Nil) = stream_session.session_keys(update.streams, name)
 }
 
-pub fn a_first_join_over_the_frame_bound_starts_empty_test() {
+pub fn a_first_join_over_the_frame_bound_is_split_test() {
   let name = unique_name("log")
   let limits =
     stream_window.Limits(..small_limits(), frame_max_bytes: frame_bound)
   let streams = stream_session.new([name], limits)
-  // Two updates, each under the bound; together over it.
   let update =
     stream_session.apply(
       streams,
@@ -399,37 +445,15 @@ pub fn a_first_join_over_the_frame_bound_starts_empty_test() {
     )
   let update =
     stream_session.apply(update.streams, [insert(name, "c")], [], "Add")
-  let #(#(#(streams, frame, errors), events), logs) =
-    log_capture.capture(fn() {
-      with_stream_events(name, fn() {
-        stream_session.join(update.streams, "c1")
-      })
-    })
-  let assert "[]" = frame
-  let assert [reason] = errors
-  let assert True =
-    string.starts_with(
-      reason,
-      "Refused the stream items filled before the join: ",
-    )
-  let assert [#("frame_too_large", 3, _)] = refused(events)
-  let assert True =
-    log_capture.has(logs, level: "error", containing: [
-      "the first join of c1",
-      "the streams start empty",
-    ])
-  // The client holds nothing, so the windows hold nothing: the next insert
-  // is at 0, and a delete of a dropped key is not sent.
-  let assert [] = connection_keys(streams, "c1", name)
-  let update =
-    stream_session.apply(
-      streams,
-      [delete(name, "a"), insert(name, "d")],
-      ["c1"],
-      "Add",
-    )
-  let assert [#(_, False, [], [#("d", 0)])] =
-    entries(stream_session.frame(update, "c1"))
+  let #(streams, frames, errors) = stream_session.join(update.streams, "c1")
+  let assert [] = errors
+  let assert stream_window.Frames(first:, rest: [_, ..] as rest) = frames
+  let parts = list.flat_map([first, ..rest], entries)
+  let assert [#(_, True, [], _), ..later] = parts
+  let assert True = list.all(later, fn(part) { !part.1 })
+  let inserts = list.flat_map(parts, fn(part) { part.3 })
+  let assert [#("a", 0), #("b", 1), #("c", 2)] = inserts
+  let assert ["a", "b", "c"] = connection_keys(streams, "c1", name)
 }
 
 // --- Unknown deletes, rejoins, dropped join frames --------------------------
@@ -459,7 +483,7 @@ pub fn a_rejoin_keeps_its_windows_and_is_sent_nothing_test() {
   let update = stream_session.apply(streams, [insert(name, "a")], ["c1"], "Add")
   let #(#(streams, frame, errors), logs) =
     log_capture.capture(fn() { stream_session.join(update.streams, "c1") })
-  let assert "[]" = frame
+  let assert True = frame == stream_window.no_frames
   let assert [] = errors
   let assert ["a"] = connection_keys(streams, "c1", name)
   let assert True =

@@ -314,8 +314,9 @@ pub const held_stream_errors_max = 32
 pub type LiveJoin {
   LiveJoin(
     conn_id: transport.ConnectionId,
-    /// The `streams` array of the join model_sync.
-    frame: String,
+    /// The `streams` arrays of the join: the first rides its model_sync,
+    /// the rest follow it on empty patches.
+    frames: stream_window.Frames,
     /// The reasons of the `error` frames to send the joiner before its
     /// join model_sync.
     errors: List(String),
@@ -1486,11 +1487,11 @@ fn begin_live_join(
     as "brazier/runtime: a join started while another one was in progress"
   let assert False = set.contains(state.joined, conn_id)
     as "brazier/runtime: a joining connection is in the joined set"
-  let #(streams, frame, errors) = stream_session.join(state.streams, conn_id)
+  let #(streams, frames, errors) = stream_session.join(state.streams, conn_id)
   RuntimeState(
     ..state,
     streams: streams,
-    live_join: Some(LiveJoin(conn_id: conn_id, frame: frame, errors: errors)),
+    live_join: Some(LiveJoin(conn_id: conn_id, frames: frames, errors: errors)),
   )
 }
 
@@ -1512,18 +1513,18 @@ fn complete_join(
   // every window filled before it (docs/design/STREAMS.md 7.2), and every
   // refusal made before it. On a later join: what its route's update made
   // for its windows. The others' stores are not part of a resync.
-  let #(state, join_frame, stream_errors) = case live_join {
-    Some(LiveJoin(conn_id: joiner, frame: frame, errors: errors)) -> {
+  let #(state, join_frames, stream_errors) = case live_join {
+    Some(LiveJoin(conn_id: joiner, frames: frames, errors: errors)) -> {
       let assert True = joiner == conn_id
         as "brazier/runtime: a join completed with another connection's stream state"
-      #(state, frame, errors)
+      #(state, frames, errors)
     }
     None -> {
       // Invariant: `accept_join` begins a live join for every join after
       // the first.
       let assert False = state.accepted_first_join
         as "brazier/runtime: a later join has no live join stream state"
-      let #(streams, frame, snapshot_errors) =
+      let #(streams, frames, snapshot_errors) =
         stream_session.join(state.streams, conn_id)
       let held = take_held_stream_errors(state.held_stream_errors, conn_id)
       #(
@@ -1532,7 +1533,7 @@ fn complete_join(
           streams: streams,
           held_stream_errors: no_held_stream_errors,
         ),
-        frame,
+        frames,
         list.append(held, snapshot_errors),
       )
     }
@@ -1555,13 +1556,14 @@ fn complete_join(
       "join_model_sync",
       fn(target) {
         case target == conn_id {
-          True -> join_frame
+          True -> join_frames.first
           False -> stream_session.empty_frame
         }
       },
     )
   let state = case sent {
-    True -> state
+    True ->
+      send_stream_rest(state, [conn_id], fn(_) { join_frames.rest }, "join")
     False ->
       RuntimeState(
         ..state,
@@ -2575,16 +2577,16 @@ fn broadcast_model(
   let #(state, update) = case joiner {
     Some(live) -> {
       // Invariant: a join's route runs one update (`route_join`).
-      let assert True = live.frame == stream_session.empty_frame
+      let assert True = live.frames == stream_window.no_frames
         as "brazier/runtime: a joiner's route ran more than one update"
-      let #(frame, update) = stream_session.take_frame(update, live.conn_id)
+      let #(frames, update) = stream_session.take_frames(update, live.conn_id)
       #(
         RuntimeState(
           ..state,
           live_join: Some(
             LiveJoin(
               ..live,
-              frame: frame,
+              frames: frames,
               errors: list.append(live.errors, update.errors),
             ),
           ),
@@ -2651,10 +2653,13 @@ fn largest_frame_bytes(
     False -> 0
     True ->
       list.fold(targets, 0, fn(largest, conn_id) {
-        int.max(
-          largest,
-          string.byte_size(stream_session.frame(update, conn_id)),
-        )
+        [
+          stream_session.frame(update, conn_id),
+          ..stream_session.rest(update, conn_id)
+        ]
+        |> list.fold(largest, fn(largest, json) {
+          int.max(largest, string.byte_size(json))
+        })
       })
   }
 }
@@ -2785,9 +2790,58 @@ fn send_stream_only(
             streams_json: stream_session.frame(update, conn_id),
           )
         })
+      let state =
+        send_stream_rest(
+          state,
+          targets,
+          stream_session.rest(update, _),
+          "stream_only",
+        )
       #(state, True)
     }
   }
+}
+
+/// Send each of `targets` the `streams` arrays `rest_for` gives it after
+/// the frame its update rode, each on an empty patch at the current
+/// revision with the connection's ack (docs/design/STREAMS.md 7.4: an
+/// update over `stream_frame_max_bytes` is split, not refused). An empty
+/// patch at the current revision is an ack to the client, which applies
+/// its stream entries under every model verdict (6.2), in order on the
+/// socket. A connection forgotten by an earlier send is skipped.
+fn send_stream_rest(
+  state: RuntimeState(model, msg),
+  targets: List(transport.ConnectionId),
+  rest_for: fn(transport.ConnectionId) -> List(String),
+  cause: String,
+) -> RuntimeState(model, msg) {
+  list.fold(targets, state, fn(state, conn_id) {
+    case rest_for(conn_id) {
+      [] -> state
+      rest -> {
+        log.info(
+          "brazier.runtime",
+          "Stream entries for "
+            <> conn_id
+            <> " ("
+            <> cause
+            <> ") are over the frame bound; sending "
+            <> int.to_string(list.length(rest))
+            <> " more frame(s) after the first",
+        )
+        list.fold(rest, state, fn(state, streams_json) {
+          send_to_targets(state, [conn_id], fn(conn_id) {
+            transport.SendPatch(
+              ops_json: "[]",
+              version: state.revision,
+              ack_clock: ack_for(state, conn_id),
+              streams_json: streams_json,
+            )
+          })
+        })
+      }
+    }
+  })
 }
 
 /// The largest title, in bytes, sent to a browser. A title is one line of
@@ -3026,6 +3080,13 @@ fn broadcast_to(
                 streams_json: stream_session.frame(update, conn_id),
               )
             })
+          let state =
+            send_stream_rest(
+              state,
+              targets,
+              stream_session.rest(update, _),
+              "broadcast_patch",
+            )
           #(state, True, string.byte_size(ops_json))
         }
         Resync(snapshot) -> {
@@ -3043,6 +3104,13 @@ fn broadcast_to(
               snapshot,
               "broadcast_resync",
               fn(conn_id) { stream_session.frame(update, conn_id) },
+            )
+          let state =
+            send_stream_rest(
+              state,
+              targets,
+              stream_session.rest(update, _),
+              "broadcast_resync",
             )
           #(state, True, model_bytes)
         }

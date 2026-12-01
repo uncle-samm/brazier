@@ -669,6 +669,21 @@ each must be positive, and `stream_max_limit` at most 1000, the largest
 limit the wire and the client accept. An earlier draft made them
 constants; decision D4 set the defaults above.
 
+Correction (Milestone 120, from Modorra's use): an update whose entries
+are over `stream_frame_max_bytes` is split across frames, not refused,
+since every app with a large list cut its entries to fit by hand.
+`stream_window.split_frames` packs the entries into arrays of at most the
+bound; a delta is cut only at an array's end, every delete before every
+insert and the inserts in ascending `at`, with `reset` on the first part
+only, so each part is a valid entry of 6.2 and the parts applied in order
+give the whole. The first array rides the update's frame; each other one
+follows at once on a `patch` with no ops at the current revision and the
+connection's ack, which the client takes as an ack and applies the
+entries of (6.2). There is no wire change. Only a part that cannot be cut
+(an entry's header with one key or one item) over the bound refuses the
+update (`frame_too_large`), which needs a bound below
+`stream_item_max_bytes`.
+
 Correction (backpressure): a refusal made before the first join (in `init`,
 the route message or a message dispatched before any connection joined)
 was only logged, so the first client was never told its streams lacked the
