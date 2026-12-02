@@ -77,7 +77,8 @@ publish-dry-run:
 	bash scripts/publish.sh --dry-run
 
 # Publishing the GitHub release starts .github/workflows/publish.yml, which
-# publishes to Hex once the hex environment is approved.
+# publishes to Hex; an owner then approves the staged release with 2FA on
+# hex.pm.
 github-release:
 	bash scripts/github_release.sh
 

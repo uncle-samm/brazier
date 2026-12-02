@@ -19,14 +19,24 @@ below it were written before the rename and keep the old names.
 without contacting Hex.
 `make release` runs the dry run, pushes main, tags `vX.Y.Z` and creates the
 GitHub release; publishing the release runs `.github/workflows/publish.yml`,
-which publishes to Hex after the `hex` environment is approved. Hex then
-holds the release until an owner approves it with 2FA under Staged releases
-on the hex.pm dashboard.
+which publishes to Hex. Hex holds the release until an owner approves it
+with 2FA under Staged releases on the hex.pm dashboard; that is the one
+approval, the `hex` environment has no required reviewer.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-02
+
 ### Fixed
 
+- A navigation (`router.push`, `router.replace`, `router.redirect`) in the
+  update of a message that an effect of `init` or of the initial route
+  dispatched could be lost: when the effect answered before the runtime had
+  registered the connection it was started for (a fast server, a slow
+  machine), the navigation found no connection, logged "has no connection
+  to navigate" and did nothing, and the page stayed where it was. The
+  runtime now registers that connection as it starts, before it handles
+  any message.
 - `scripts/publish.sh` says when Hex holds a release for approval instead
   of only failing with "Hex does not serve brazier X". Hex stages a release
   published with a key when the package has staged publishing on (or
