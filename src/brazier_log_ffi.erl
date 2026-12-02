@@ -19,7 +19,8 @@
 %% A format string that does not match its arguments is a programming
 %% error: io_lib:format raises badarg and the caller crashes loudly.
 -export([debug/2, debug/3, info/2, info/3, notice/2, notice/3,
-         warning/2, warning/3, error/2, error/3, text/3, allowed/1]).
+         warning/2, warning/3, error/2, error/3, text/3, allowed/1,
+         get_context/0, set_context/1]).
 
 %% Whether an event at Level would pass the logger's level checks. The
 %% Gleam side (brazier/log) asks before it builds a line, as this module
@@ -60,3 +61,16 @@ log(Level, Context, Format, Args) when is_binary(Context), is_list(Args) ->
 
 emit(Level, Context, Line) when is_binary(Line) ->
     logger:log(Level, Line, #{domain => [brazier], brazier_context => Context}).
+
+%% A process's log context (brazier/log.context): a list of {Key, Value}
+%% binaries in its logger process metadata, which logger adds to every
+%% event the process logs.
+get_context() ->
+    case logger:get_process_metadata() of
+        #{brazier_ctx := Fields} -> Fields;
+        _ -> []
+    end.
+
+set_context(Fields) when is_list(Fields) ->
+    logger:update_process_metadata(#{brazier_ctx => Fields}),
+    nil.

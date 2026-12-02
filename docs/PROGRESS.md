@@ -10,7 +10,7 @@
 
 ## Current Status
 
-**Active Milestone:** 120 — What Modorra's UI found (branch `claude/project-thread-9gz0ky`); 119 (Web Push) merged into main as #2, its release is 0.2.0 with 120
+**Active Milestone:** 121 — Logs a log store can filter (branch `claude/project-thread-m7gg3t`); 120 (What Modorra's UI found) released as 0.2.1
 **Last Completed:** 117 — Full Review Remediation (merged into main 2026-11-05)
 **Build Status:** GREEN (zero errors, zero warnings) on Gleam 1.19.2
 **Test Status:** GREEN (2496 tests passed, 0 failures; CDP 1033/1033 desktop, 1044/1044 mobile)
@@ -1048,6 +1048,18 @@
 - [x] A navigation in the update of a message that an effect of `init` or the initial route dispatched was lost when the effect answered before the runtime registered its connection. Found by Modorra's browser check on Ubicloud's standard runners (2026-12-02): after GitHub's way back, the UI's `GitHubConnected` (the answer of the code exchange started for the initial route) came before the `ClientConnected` that `spawn_and_connect` sent once `actor.start` returned, so `router.replace("/settings")` logged "has no connection to navigate" and the page stayed on `/github/created`. The runtime's initialiser now registers the connection it is started for (`FirstConnection`, through `register_connection`), so it is in the state before the runtime handles any message; `runtime.start` registers none, as before. `effect_of_init_navigates_the_connection_it_started_for_test` (an `init` effect that dispatches at once) fails on the old runtime and passes now. `static_serving_test.unreadable_file_is_a_loud_500_test` fails in this container only because it runs as root (a mode-0 file is readable); it is not touched.
 - [x] The `hex` environment of the Publish workflow has no required reviewer (Sam, 2026-12-02: "Since we have to approve it in hex we could remove the approval in the CI right?"): Hex stages every release published with a key until an owner approves it with 2FA, so that is the one approval. The workflow, `publish.sh`, `github_release.sh`, the Makefile and this CHANGELOG say so. The reviewer itself is a repository setting (Settings, Environments, hex), which Sam removes.
 - [x] Version 0.2.1.
+
+### Milestone 121: Logs a log store can filter 🚧
+> Modorra's logs become JSON lines in a log store, filtered by user,
+> session, agent and host (Modorra's `docs/logging.md`, "Dimensions").
+> Brazier logs a lot already (lifecycle, joins, events, navigations,
+> broadcasts), but as text with no context: its lines could not be told
+> apart by session.
+
+- [x] `brazier/log.context`, `forget`, `current_context`: `#(key, value)` strings in the logger's process metadata (`brazier_ctx`), which logger adds to each line the process logs, Gleam's and `brazier_log_ffi`'s alike. The printed text is unchanged.
+- [x] A session's runtime sets `session` (`session.log_label`: the first 16 hex characters of the SHA-256 of the id, as `session.binding_fingerprint` gives it whole; the id is a bearer secret) and `path` (`log_path.field`: no query or fragment, at most 256 bytes, not quoted), and a navigation moves `path`. The connection's handler that mounts it carries `conn` too; `runtime.start` outside the transport leaves the caller's context alone.
+- [x] `log_context_test`: merging and forgetting, a line's metadata, the label, the path field, a runtime's lines and its navigation's, and that no line or field holds the session id.
+- [ ] The app's own fields (Modorra's UI: the signed-in user) and a JSON handler: in the app, which owns its format.
 
 ### Earlier milestones (1–116)
 Archived verbatim in [docs/archive/PROGRESS.md](archive/PROGRESS.md).

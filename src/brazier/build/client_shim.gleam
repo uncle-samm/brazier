@@ -32,4 +32,17 @@ pub fn error(module: String, message: String) -> Nil {
 fn line(level: String, module: String, message: String) -> String {
   level <> \" [\" <> module <> \"] \" <> message
 }
+
+/// The browser's console has no log context: the server's lines carry it.
+pub fn context(_fields: List(#(String, String))) -> Nil {
+  Nil
+}
+
+pub fn forget(_keys: List(String)) -> Nil {
+  Nil
+}
+
+pub fn current_context() -> List(#(String, String)) {
+  []
+}
 "

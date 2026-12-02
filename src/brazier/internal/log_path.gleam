@@ -24,14 +24,7 @@ pub const max_bytes = 256
 /// `path` for a log line: without its query and fragment, cut to
 /// `max_bytes`, quoted. A cut path ends with the number of bytes left out.
 pub fn describe(path: String) -> String {
-  let path = case string.split_once(path, "?") {
-    Ok(#(before, _query)) -> before
-    Error(Nil) -> path
-  }
-  let path = case string.split_once(path, "#") {
-    Ok(#(before, _fragment)) -> before
-    Error(Nil) -> path
-  }
+  let path = without_query(path)
   let size = string.byte_size(path)
   case size > max_bytes {
     False -> string.inspect(path)
@@ -44,6 +37,28 @@ pub fn describe(path: String) -> String {
       }
       string.inspect(kept) <> " (" <> int.to_string(left_out) <> unit
     }
+  }
+}
+
+/// `path` for a log line's `path` field (`brazier/log.context`): without
+/// its query and fragment, and at most `max_bytes`, but not quoted. A field
+/// is a value of its own, which the handler that writes it escapes.
+pub fn field(path: String) -> String {
+  let path = without_query(path)
+  case string.byte_size(path) > max_bytes {
+    False -> path
+    True -> utf8_prefix(<<path:utf8>>, max_bytes, 0)
+  }
+}
+
+fn without_query(path: String) -> String {
+  let path = case string.split_once(path, "?") {
+    Ok(#(before, _query)) -> before
+    Error(Nil) -> path
+  }
+  case string.split_once(path, "#") {
+    Ok(#(before, _fragment)) -> before
+    Error(Nil) -> path
   }
 }
 

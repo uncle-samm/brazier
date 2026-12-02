@@ -364,6 +364,18 @@ logs it with the same module tag and format as `brazier/log`, and carries the
 tag in the log metadata (`brazier_context`). The build's `exit_failure` is the
 one exception: it prints its reason to standard error and halts.
 
+A process can also carry a log context (`brazier/log.context`): `#(key,
+value)` strings in its logger process metadata under `brazier_ctx`, which
+logger adds to every line the process logs. A session's runtime carries
+`session` (`session.log_label`: the first 16 hex characters of the SHA-256
+of the session id, never the id, which is a bearer secret) and `path` (the
+page's path without its query, updated on each navigation). The connection
+handler that mounts the session carries `conn` too. An app adds its own,
+such as the signed-in user, from `init` or `update`, which run in those
+processes. The text the `logging` package prints is unchanged; a handler
+that writes structured lines reads `brazier_context` and `brazier_ctx`
+from the metadata.
+
 ## Supervision (`application.gleam`)
 
 `brazier.start` runs `application.start_supervised`. Before it starts any

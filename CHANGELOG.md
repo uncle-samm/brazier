@@ -25,6 +25,15 @@ approval, the `hex` environment has no required reviewer.
 
 ## [Unreleased]
 
+### Added
+
+- `brazier/log.context`, `forget` and `current_context`: fields every line a
+  process logs carries in the logger's metadata (`brazier_ctx`), for a
+  handler that writes structured lines. A session's runtime sets `session`
+  (`session.log_label`, a label that is not the session id) and `path`, and
+  the connection's handler `conn` too, so one session's lines can be told
+  from another's. The printed text is unchanged.
+
 ## [0.2.1] - 2026-12-02
 
 ### Fixed
