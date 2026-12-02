@@ -53,6 +53,16 @@ pub fn a_line_names_its_module_test() {
   assert lines == [#("[brazier.test] named", "brazier.test")]
 }
 
+/// Brazier's lines, Gleam's and Erlang's, pass the filters of OTP's
+/// default handler, which drops a line in any domain but OTP's: a
+/// `[brazier]` domain once hid every one of them from the terminal.
+pub fn the_default_handler_logs_brazier_lines_test() {
+  assert default_handler_passes(fn() {
+    log.warning("brazier.test", "from Gleam")
+    erlang_warning("brazier.test", "from Erlang")
+  })
+}
+
 pub fn the_session_label_is_not_the_session_test() {
   let label = session.log_label(session_id)
   assert string.length(label) == 16
@@ -189,6 +199,12 @@ fn config() -> runtime.RuntimeConfig(Int, Nil) {
     streams: runtime.no_streams(),
   )
 }
+
+@external(erlang, "brazier_log_context_test_ffi", "default_handler_passes")
+fn default_handler_passes(run: fn() -> Nil) -> Bool
+
+@external(erlang, "brazier_log_ffi", "warning")
+fn erlang_warning(context: String, text: String) -> Nil
 
 @external(erlang, "brazier_log_context_test_ffi", "capture_modules")
 fn capture_modules(run: fn() -> a) -> #(a, List(#(String, String)))

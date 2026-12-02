@@ -42,6 +42,15 @@ approval, the `hex` environment has no required reviewer.
   WebSocket upgrade for the connected mount. For an app behind a sign-in proxy
   that sets who the user is (`x-forwarded-user`), so its lines can say so.
 
+### Fixed
+
+- Brazier's lines from its Erlang modules (the HTTP listener and its
+  connections, the ETS owner, the application tree) never reached the
+  terminal or the journal: they were logged in a `[brazier]` logger domain,
+  and OTP's default handler logs only events with no domain or an OTP one.
+  They now carry no domain, and a test checks every Brazier line passes the
+  default handler's filters.
+
 ## [0.2.1] - 2026-12-02
 
 ### Fixed

@@ -1062,7 +1062,8 @@
 - [x] `brazier.request_header(ctx, name)` (`context.with_headers`, set by `ssr` from the page's request and by the runtime from the WebSocket upgrade), so an app behind a sign-in proxy can read who the user is (`x-forwarded-user`) in `init` and put it in its log context. `request_header_test`.
 - [x] Every Gleam line names its module in the metadata (`brazier_context`), as `brazier_log_ffi`'s lines do, so a structured handler need not parse it out of the text.
 - [x] A runtime a connection starts takes the context the connection's handler has after `init` and the initial route, without `conn`, so the fields the app sets in `init` (the signed-in user) are on its `update` lines too; the runtime's own `session` and `path` win. `log_context_test` covers both.
-- [x] Version 0.2.2 (additions only).
+- [x] Brazier's Erlang lines carried `domain => [brazier]`, which OTP's default handler drops (its `filter_default` is `stop`; only no domain or `[otp]` pass), so none of them ever printed; routing the Gleam lines the same way made every app silent in CI's browser runs. No domain now; `log_context_test` runs Brazier's lines through the default handler's filters.
+- [x] Version 0.2.2 (an addition and a fix).
 - [ ] The app's own fields (Modorra's UI: the signed-in user) and a JSON handler: in the app, which owns its format.
 
 ### Earlier milestones (1–116)

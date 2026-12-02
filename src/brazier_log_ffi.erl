@@ -12,7 +12,10 @@
 %% Every line has the shape the Gleam side uses (brazier/log):
 %%   [brazier.http_conns] started port=8080 max_connections=10000 ...
 %% and carries its context in the metadata too, for handlers that read it:
-%%   #{domain => [brazier], brazier_context => <<"brazier.http_conns">>}
+%%   #{brazier_context => <<"brazier.http_conns">>}
+%% It carries no logger domain: OTP's default handler logs only events with
+%% no domain or one under [otp] (its filter_default is stop), so a line in
+%% a [brazier] domain never reached the terminal or the journal.
 %%
 %% Formatting runs only when the level is enabled (logger:allow/2), so a
 %% disabled debug line costs one level check, as with the logger macros.
@@ -66,7 +69,7 @@ line(Level, Context, Line) when is_atom(Level), is_binary(Context), is_binary(Li
     nil.
 
 emit(Level, Context, Line) when is_binary(Line) ->
-    logger:log(Level, Line, #{domain => [brazier], brazier_context => Context}).
+    logger:log(Level, Line, #{brazier_context => Context}).
 
 %% A process's log context (brazier/log.context): a list of {Key, Value}
 %% binaries in its logger process metadata, which logger adds to every
