@@ -100,6 +100,18 @@ pub fn cookie(ctx: Context, name: String) -> Result(String, Nil) {
   context.cookie(ctx, name)
 }
 
+/// A header of the request that started the session, by its name in
+/// lowercase: the page's request for the dead render, the WebSocket's
+/// upgrade for the connected mount.
+///
+/// A header says what the client sent, unless a proxy in front of the app
+/// sets it itself: read one for who the user is (`x-forwarded-user` from a
+/// sign-in proxy, say) only when every request reaches the app through
+/// that proxy, which replaces what the client sent.
+pub fn request_header(ctx: Context, name: String) -> Result(String, Nil) {
+  context.header(ctx, name)
+}
+
 /// True for the connected mount, False for the dead render (LiveView's
 /// `connected?/1`).
 pub fn is_connected(ctx: Context) -> Bool {

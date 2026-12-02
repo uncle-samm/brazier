@@ -874,6 +874,14 @@ pub fn binding_fingerprint(session_id: String) -> String {
   ffi_binding_fingerprint(session_id)
 }
 
+/// A session's label in the logs (`brazier/log.context`): the first 16
+/// characters of `binding_fingerprint`. The id itself is a bearer secret
+/// and never reaches a log; the label tells one session's lines from
+/// another's and opens nothing.
+pub fn log_label(session_id: String) -> String {
+  string.slice(binding_fingerprint(session_id), 0, 16)
+}
+
 // === Live-connection binding ===
 
 /// Start the live-connection registry scope, not linked to the caller, when

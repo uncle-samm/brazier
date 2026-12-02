@@ -12,14 +12,18 @@
 %% Every line has the shape the Gleam side uses (brazier/log):
 %%   [brazier.http_conns] started port=8080 max_connections=10000 ...
 %% and carries its context in the metadata too, for handlers that read it:
-%%   #{domain => [brazier], brazier_context => <<"brazier.http_conns">>}
+%%   #{brazier_context => <<"brazier.http_conns">>}
+%% It carries no logger domain: OTP's default handler logs only events with
+%% no domain or one under [otp] (its filter_default is stop), so a line in
+%% a [brazier] domain never reached the terminal or the journal.
 %%
 %% Formatting runs only when the level is enabled (logger:allow/2), so a
 %% disabled debug line costs one level check, as with the logger macros.
 %% A format string that does not match its arguments is a programming
 %% error: io_lib:format raises badarg and the caller crashes loudly.
 -export([debug/2, debug/3, info/2, info/3, notice/2, notice/3,
-         warning/2, warning/3, error/2, error/3, text/3, allowed/1]).
+         warning/2, warning/3, error/2, error/3, text/3, allowed/1,
+         line/3, get_context/0, set_context/1]).
 
 %% Whether an event at Level would pass the logger's level checks. The
 %% Gleam side (brazier/log) asks before it builds a line, as this module
@@ -58,5 +62,24 @@ log(Level, Context, Format, Args) when is_binary(Context), is_list(Args) ->
         false -> ok
     end.
 
+%% A finished line from the Gleam side (brazier/log), which has already
+%% asked allowed/1 and built the "[Context] text" line.
+line(Level, Context, Line) when is_atom(Level), is_binary(Context), is_binary(Line) ->
+    emit(Level, Context, Line),
+    nil.
+
 emit(Level, Context, Line) when is_binary(Line) ->
-    logger:log(Level, Line, #{domain => [brazier], brazier_context => Context}).
+    logger:log(Level, Line, #{brazier_context => Context}).
+
+%% A process's log context (brazier/log.context): a list of {Key, Value}
+%% binaries in its logger process metadata, which logger adds to every
+%% event the process logs.
+get_context() ->
+    case logger:get_process_metadata() of
+        #{brazier_ctx := Fields} -> Fields;
+        _ -> []
+    end.
+
+set_context(Fields) when is_list(Fields) ->
+    logger:update_process_metadata(#{brazier_ctx => Fields}),
+    nil.

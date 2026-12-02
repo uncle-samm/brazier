@@ -251,6 +251,7 @@ pub fn render_page_with_bundle(
               is_connected: False,
               session_id: session_id_for_request(req),
             )
+            |> context.with_headers(req.headers)
           case config.init(ctx) {
             Error(init_error) -> render_init_error(config, init_error, path)
             Ok(#(state, init_effects)) -> {

@@ -67,7 +67,7 @@ pub fn log_shim_matches_server_log_api_test() {
     |> dict.delete("configure")
     |> dict.delete("set_level")
   let assert True = public_functions(shim) == expected
-  let assert True = dict.size(expected) == 4
+  let assert True = dict.size(expected) == 7
 }
 
 // --- discovery ---------------------------------------------------------------

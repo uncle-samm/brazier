@@ -97,6 +97,7 @@ import brazier/log
 import brazier/notification.{type Notification, Notification}
 import brazier/patch
 import brazier/pubsub
+import brazier/session
 import brazier/ssr
 import brazier/telemetry
 import brazier/transport
@@ -522,6 +523,14 @@ fn start_actor(
   recovered: Option(Recovery(model)),
 ) -> Result(Subject(RuntimeMessage(msg)), error.BrazierError) {
   let started_at = monotonic_time()
+  let log_context = runtime_log_context(ctx, page_uri)
+  // The connection's handler runs `init` and the initial route: its lines
+  // say which connection and session. A runtime started outside the
+  // transport leaves the caller's context alone.
+  case connection_id == no_connection {
+    True -> Nil
+    False -> log.context([#("conn", connection_id), ..log_context])
+  }
   use mounted <- result.try(mount(config, ctx, page_uri, connection_id))
   // `init` and the initial route run first, as LiveView re-runs `mount` on
   // a reconnect: their effects and route message stand, and `restore` gets
@@ -532,7 +541,47 @@ fn start_actor(
     Some(recovery) ->
       restore_mounted(recovery, mounted, page_uri, connection_id)
   })
-  spawn_actor(config, mounted, page_uri, started_at, connection_id, first)
+  let actor_context = case connection_id == no_connection {
+    True -> log_context
+    False -> inherited_log_context(log_context)
+  }
+  spawn_actor(
+    config,
+    mounted,
+    page_uri,
+    started_at,
+    connection_id,
+    first,
+    actor_context,
+  )
+}
+
+/// The runtime's log context when a connection started it: what the
+/// connection's handler carries after `init` and the initial route (the
+/// fields the app set there, such as the signed-in user, so its `update`
+/// lines carry them too), without `conn`, as the runtime serves every
+/// connection of its session, and with the runtime's own fields taking
+/// their place.
+fn inherited_log_context(
+  own: List(#(String, String)),
+) -> List(#(String, String)) {
+  let own_keys = ["conn", ..list.map(own, fn(field) { field.0 })]
+  log.current_context()
+  |> list.filter(fn(field) { !list.contains(own_keys, field.0) })
+  |> list.append(own)
+}
+
+/// What every line of a session's runtime carries in its log context
+/// (`brazier/log.context`): the session, by a label that is not its id
+/// (the id is a bearer secret), and the page's path. A runtime serves
+/// every connection of its session, so the connection is not in it; the
+/// lines about one connection name it.
+fn runtime_log_context(ctx: Context, page_uri: Uri) -> List(#(String, String)) {
+  let session = case context.session_id(ctx) {
+    Ok(id) -> [#("session", session.log_label(id))]
+    Error(Nil) -> []
+  }
+  [#("path", log_path.field(page_uri.path)), ..session]
 }
 
 /// Put the recovered model in place of the mounted one. `restore` is app
@@ -671,6 +720,7 @@ fn spawn_actor(
   started_at: Int,
   connection_id: String,
   first: Option(FirstConnection),
+  log_context: List(#(String, String)),
 ) -> Result(Subject(RuntimeMessage(msg)), error.BrazierError) {
   let Mounted(
     model: initial_model,
@@ -680,6 +730,7 @@ fn spawn_actor(
   ) = mounted
   let result =
     actor.new_with_initialiser(5000, fn(subject) {
+      log.context(log_context)
       // Presence first: a refused tracking fails the start before any
       // effect runs.
       use watcher <- result.try(start_presence(
@@ -1086,6 +1137,7 @@ fn handle_message(
         False ->
           actor.continue(reject_before_join(state, conn_id, "navigation"))
         True -> {
+          log.context([#("path", log_path.field(path))])
           log.info(
             "brazier.runtime",
             "Navigation: " <> conn_id <> " → " <> log_path(path),
@@ -3595,12 +3647,15 @@ pub fn connected_context(
   use page <- result.try(transport.get_upgrade_page(req))
   let page_uri =
     uri.Uri(..request.to_uri(req), path: page.path, query: page.query)
-  Ok(context.new(
-    uri: page_uri,
-    cookies: cookie.parse(req),
-    is_connected: True,
-    session_id: ssr.session_id_for_request(req),
-  ))
+  Ok(
+    context.new(
+      uri: page_uri,
+      cookies: cookie.parse(req),
+      is_connected: True,
+      session_id: ssr.session_id_for_request(req),
+    )
+    |> context.with_headers(req.headers),
+  )
 }
 
 fn spawn_and_connect(

@@ -21,6 +21,9 @@ pub opaque type Context {
     is_connected: Bool,
     /// Fingerprint of the browser session cookie, when there is one.
     session_id: Result(String, Nil),
+    /// The request's headers, names in lowercase: the page's request for
+    /// the dead render, the WebSocket upgrade for the connected mount.
+    headers: List(#(String, String)),
   )
 }
 
@@ -37,7 +40,18 @@ pub fn new(
     cookies: cookies,
     is_connected: is_connected,
     session_id: session_id,
+    headers: [],
   )
+}
+
+/// `ctx` with the headers of the request it was built from.
+pub fn with_headers(ctx: Context, headers: List(#(String, String))) -> Context {
+  Context(..ctx, headers: headers)
+}
+
+/// The first header named `name` (lowercase, as `gleam/http` keeps them).
+pub fn header(ctx: Context, name: String) -> Result(String, Nil) {
+  list.key_find(ctx.headers, name)
 }
 
 pub fn uri(ctx: Context) -> Uri {

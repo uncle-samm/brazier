@@ -20,7 +20,8 @@ constructors and started with `brazier.start(app, port)`:
 | `brazier.full_application(init:, update:, sync:, local:, view:)` | on the server, with effects | server `state`, synced `model`, browser `local` |
 
 - **`init(Context)`** receives the request context (`brazier.uri`,
-  `brazier.cookie`, `brazier.is_connected`, `brazier.session_id`). It runs twice:
+  `brazier.cookie`, `brazier.is_connected`, `brazier.session_id`,
+  `brazier.request_header`). It runs twice:
   once for the HTML render and once for the connected mount. Effects returned
   on the HTML render are dropped. It returns `Result(_, InitError)`: an
   `Error` is answered with its status on the HTML render and closes the
@@ -363,6 +364,21 @@ Erlang modules log through `brazier_log_ffi`, which formats the message and
 logs it with the same module tag and format as `brazier/log`, and carries the
 tag in the log metadata (`brazier_context`). The build's `exit_failure` is the
 one exception: it prints its reason to standard error and halts.
+
+A process can also carry a log context (`brazier/log.context`): `#(key,
+value)` strings in its logger process metadata under `brazier_ctx`, which
+logger adds to every line the process logs. A session's runtime carries
+`session` (`session.log_label`: the first 16 hex characters of the SHA-256
+of the session id, never the id, which is a bearer secret) and `path` (the
+page's path without its query, updated on each navigation). The connection
+handler that mounts the session carries `conn` too. An app adds its own,
+such as the signed-in user, from `init` or `update`, which run in those
+processes; the runtime starts with what the handler carries after `init`,
+without `conn`, so a field set in `init` is on the `update` lines too.
+Every line, from Gleam or Erlang, names its module under
+`brazier_context`. The text the `logging` package prints is unchanged; a handler
+that writes structured lines reads `brazier_context` and `brazier_ctx`
+from the metadata.
 
 ## Supervision (`application.gleam`)
 
