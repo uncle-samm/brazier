@@ -19,11 +19,11 @@ jobs:
     name: Publish ${{ github.event.release.tag_name }} to Hex
     runs-on: ubuntu-latest
     # The `hex` environment holds HEXPM_API_KEY, a key that can publish, so
-    # only this job can read it. A required reviewer on the environment makes
-    # every publish wait for approval. Hex then stages the release until an
-    # owner approves it with 2FA on hex.pm (Staged releases on the
-    # dashboard); publish.sh names it in a warning and waits up to 30
-    # minutes for that approval.
+    # only this job can read it. The environment has no required reviewer:
+    # the one approval is Hex's. Hex stages the release until an owner
+    # approves it with 2FA on hex.pm (Staged releases on the dashboard), so
+    # nothing reaches Hex without an owner; publish.sh names the staged
+    # release in a warning and waits up to 30 minutes for that approval.
     environment: hex
     env:
       HEXPM_API_KEY: ${{ secrets.HEXPM_API_KEY }}

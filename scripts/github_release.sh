@@ -54,5 +54,5 @@ release_step "creating the GitHub release $tag at $head"
 gh release create "$tag" \
   --verify-tag \
   --title "$tag" \
-  --notes "The changes are listed under $version in [CHANGELOG.md]($repo_url/blob/$tag/CHANGELOG.md). Publishing this release publishes $version to Hex (.github/workflows/publish.yml), after approval of the hex environment."
-release_step "created the GitHub release $tag; approve the Publish workflow's hex environment to publish to Hex"
+  --notes "The changes are listed under $version in [CHANGELOG.md]($repo_url/blob/$tag/CHANGELOG.md). Publishing this release publishes $version to Hex (.github/workflows/publish.yml); an owner then approves the staged release with 2FA on hex.pm."
+release_step "created the GitHub release $tag; the Publish workflow publishes it to Hex, where an owner approves the staged release with 2FA (Staged releases on hex.pm)"

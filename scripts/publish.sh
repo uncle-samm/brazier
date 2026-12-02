@@ -29,8 +29,8 @@
 # --release-tag is the publish from a GitHub release
 # (.github/workflows/publish.yml): it checks the tag against the version and
 # HEAD, then answers Gleam's confirmation prompts (--yes, and the 0.x
-# versioning prompt on stdin), since nobody is at a terminal. Approving the
-# workflow's `hex` environment is the confirmation.
+# versioning prompt on stdin), since nobody is at a terminal. An owner
+# approving the staged release with 2FA on hex.pm is the confirmation.
 #
 # After `gleam publish`, the script refuses unless Hex serves the release:
 # Gleam exits 0 when a prompt's answer stops the publish.
