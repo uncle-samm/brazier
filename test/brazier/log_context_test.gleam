@@ -45,6 +45,14 @@ pub fn a_line_carries_its_process_context_test() {
     ]
 }
 
+/// A Gleam line names its module in the metadata, as an Erlang one does,
+/// so a structured handler need not parse it out of the text.
+pub fn a_line_names_its_module_test() {
+  let #(Nil, lines) =
+    capture_modules(fn() { log.warning("brazier.test", "named") })
+  assert lines == [#("[brazier.test] named", "brazier.test")]
+}
+
 pub fn the_session_label_is_not_the_session_test() {
   let label = session.log_label(session_id)
   assert string.length(label) == 16
@@ -104,6 +112,40 @@ pub fn a_runtime_carries_its_session_and_path_test() {
   })
 }
 
+/// What the app adds to the context in `init`, in the connection's
+/// handler, the runtime's own lines carry too; the connection does not,
+/// and the runtime's own fields win.
+pub fn a_runtime_inherits_what_init_adds_test() {
+  let config =
+    runtime.RuntimeConfig(..config(), init: fn(_ctx) {
+      log.context([#("user", "sam"), #("path", "/forged")])
+      Ok(#(0, effect.none()))
+    })
+  let #(_, lines) =
+    capture(fn() {
+      let assert Ok(_) =
+        runtime.start_and_connect(
+          config,
+          page("/users/7"),
+          "c1",
+          process.new_subject(),
+        )
+        as "the runtime must start"
+      Nil
+    })
+  let label = session.log_label(session_id)
+  let assert Ok(#(_, ctx)) =
+    list.find(lines, fn(line) {
+      string.contains(line.0, "Runtime initialising")
+    })
+    as "the runtime says it is starting, from its own process"
+  assert ctx == [#("user", "sam"), #("path", "/users/7"), #("session", label)]
+  // The connection's handler keeps what it had, with what init added.
+  assert list.key_find(log.current_context(), "conn") == Ok("c1")
+  assert list.key_find(log.current_context(), "user") == Ok("sam")
+  log.forget(["conn", "user", "path", "session"])
+}
+
 /// A runtime started outside the transport leaves its caller's context as
 /// it was.
 pub fn the_caller_keeps_its_context_test() {
@@ -147,6 +189,9 @@ fn config() -> runtime.RuntimeConfig(Int, Nil) {
     streams: runtime.no_streams(),
   )
 }
+
+@external(erlang, "brazier_log_context_test_ffi", "capture_modules")
+fn capture_modules(run: fn() -> a) -> #(a, List(#(String, String)))
 
 @external(erlang, "brazier_log_context_test_ffi", "capture")
 fn capture(run: fn() -> a) -> #(a, List(#(String, List(#(String, String)))))

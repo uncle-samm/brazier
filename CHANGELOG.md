@@ -25,6 +25,8 @@ approval, the `hex` environment has no required reviewer.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-02
+
 ### Added
 
 - `brazier/log.context`, `forget` and `current_context`: fields every line a
@@ -32,7 +34,13 @@ approval, the `hex` environment has no required reviewer.
   handler that writes structured lines. A session's runtime sets `session`
   (`session.log_label`, a label that is not the session id) and `path`, and
   the connection's handler `conn` too, so one session's lines can be told
-  from another's. The printed text is unchanged.
+  from another's. The printed text is unchanged. What the app adds in
+  `init` (the signed-in user, say) the runtime's lines carry too, and every
+  line names its module in the metadata (`brazier_context`).
+- `brazier.request_header(ctx, name)`: a header of the request that started
+  the session, in `init`: the page's request for the dead render, the
+  WebSocket upgrade for the connected mount. For an app behind a sign-in proxy
+  that sets who the user is (`x-forwarded-user`), so its lines can say so.
 
 ## [0.2.1] - 2026-12-02
 

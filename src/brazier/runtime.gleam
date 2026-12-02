@@ -541,6 +541,10 @@ fn start_actor(
     Some(recovery) ->
       restore_mounted(recovery, mounted, page_uri, connection_id)
   })
+  let actor_context = case connection_id == no_connection {
+    True -> log_context
+    False -> inherited_log_context(log_context)
+  }
   spawn_actor(
     config,
     mounted,
@@ -548,8 +552,23 @@ fn start_actor(
     started_at,
     connection_id,
     first,
-    log_context,
+    actor_context,
   )
+}
+
+/// The runtime's log context when a connection started it: what the
+/// connection's handler carries after `init` and the initial route (the
+/// fields the app set there, such as the signed-in user, so its `update`
+/// lines carry them too), without `conn`, as the runtime serves every
+/// connection of its session, and with the runtime's own fields taking
+/// their place.
+fn inherited_log_context(
+  own: List(#(String, String)),
+) -> List(#(String, String)) {
+  let own_keys = ["conn", ..list.map(own, fn(field) { field.0 })]
+  log.current_context()
+  |> list.filter(fn(field) { !list.contains(own_keys, field.0) })
+  |> list.append(own)
 }
 
 /// What every line of a session's runtime carries in its log context
@@ -3628,12 +3647,15 @@ pub fn connected_context(
   use page <- result.try(transport.get_upgrade_page(req))
   let page_uri =
     uri.Uri(..request.to_uri(req), path: page.path, query: page.query)
-  Ok(context.new(
-    uri: page_uri,
-    cookies: cookie.parse(req),
-    is_connected: True,
-    session_id: ssr.session_id_for_request(req),
-  ))
+  Ok(
+    context.new(
+      uri: page_uri,
+      cookies: cookie.parse(req),
+      is_connected: True,
+      session_id: ssr.session_id_for_request(req),
+    )
+    |> context.with_headers(req.headers),
+  )
 }
 
 fn spawn_and_connect(

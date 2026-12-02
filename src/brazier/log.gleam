@@ -10,7 +10,8 @@
 /// `update`. The browser's `brazier/log` has none. The text the
 /// `logging` package prints does not show them; a handler that writes
 /// structured lines (JSON for a log store) reads them, and the module
-/// context, from the metadata (`brazier_context`).
+/// context, from the metadata (`brazier_context`), which every line
+/// carries, from Gleam and from Brazier's Erlang modules alike.
 ///
 /// Each level function asks the logger whether the level is enabled
 /// (`logger:allow/2`, the check OTP's `?LOG_DEBUG` macros make) before it
@@ -55,10 +56,16 @@ pub fn error(module: String, message: String) -> Nil {
 
 fn emit(level: logging.LogLevel, module: String, message: String) -> Nil {
   case allowed(level) {
-    True -> logging.log(level, "[" <> module <> "] " <> message)
+    True -> log_line(level, module, "[" <> module <> "] " <> message)
     False -> Nil
   }
 }
+
+/// Logs the finished `line` with `module` in the metadata
+/// (`brazier_context`), as Brazier's Erlang modules do, so a handler that
+/// writes structured lines can name the module without parsing the text.
+@external(erlang, "brazier_log_ffi", "line")
+fn log_line(level: logging.LogLevel, module: String, line: String) -> Nil
 
 /// Whether the logger would pass an event at `level` (`logger:allow/2`).
 @external(erlang, "brazier_log_ffi", "allowed")

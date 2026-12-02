@@ -1059,6 +1059,10 @@
 - [x] `brazier/log.context`, `forget`, `current_context`: `#(key, value)` strings in the logger's process metadata (`brazier_ctx`), which logger adds to each line the process logs, Gleam's and `brazier_log_ffi`'s alike. The printed text is unchanged.
 - [x] A session's runtime sets `session` (`session.log_label`: the first 16 hex characters of the SHA-256 of the id, as `session.binding_fingerprint` gives it whole; the id is a bearer secret) and `path` (`log_path.field`: no query or fragment, at most 256 bytes, not quoted), and a navigation moves `path`. The connection's handler that mounts it carries `conn` too; `runtime.start` outside the transport leaves the caller's context alone.
 - [x] `log_context_test`: merging and forgetting, a line's metadata, the label, the path field, a runtime's lines and its navigation's, and that no line or field holds the session id.
+- [x] `brazier.request_header(ctx, name)` (`context.with_headers`, set by `ssr` from the page's request and by the runtime from the WebSocket upgrade), so an app behind a sign-in proxy can read who the user is (`x-forwarded-user`) in `init` and put it in its log context. `request_header_test`.
+- [x] Every Gleam line names its module in the metadata (`brazier_context`), as `brazier_log_ffi`'s lines do, so a structured handler need not parse it out of the text.
+- [x] A runtime a connection starts takes the context the connection's handler has after `init` and the initial route, without `conn`, so the fields the app sets in `init` (the signed-in user) are on its `update` lines too; the runtime's own `session` and `path` win. `log_context_test` covers both.
+- [x] Version 0.2.2 (additions only).
 - [ ] The app's own fields (Modorra's UI: the signed-in user) and a JSON handler: in the app, which owns its format.
 
 ### Earlier milestones (1–116)

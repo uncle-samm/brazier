@@ -20,7 +20,8 @@ constructors and started with `brazier.start(app, port)`:
 | `brazier.full_application(init:, update:, sync:, local:, view:)` | on the server, with effects | server `state`, synced `model`, browser `local` |
 
 - **`init(Context)`** receives the request context (`brazier.uri`,
-  `brazier.cookie`, `brazier.is_connected`, `brazier.session_id`). It runs twice:
+  `brazier.cookie`, `brazier.is_connected`, `brazier.session_id`,
+  `brazier.request_header`). It runs twice:
   once for the HTML render and once for the connected mount. Effects returned
   on the HTML render are dropped. It returns `Result(_, InitError)`: an
   `Error` is answered with its status on the HTML render and closes the
@@ -372,7 +373,10 @@ of the session id, never the id, which is a bearer secret) and `path` (the
 page's path without its query, updated on each navigation). The connection
 handler that mounts the session carries `conn` too. An app adds its own,
 such as the signed-in user, from `init` or `update`, which run in those
-processes. The text the `logging` package prints is unchanged; a handler
+processes; the runtime starts with what the handler carries after `init`,
+without `conn`, so a field set in `init` is on the `update` lines too.
+Every line, from Gleam or Erlang, names its module under
+`brazier_context`. The text the `logging` package prints is unchanged; a handler
 that writes structured lines reads `brazier_context` and `brazier_ctx`
 from the metadata.
 

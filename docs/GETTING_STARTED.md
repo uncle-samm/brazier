@@ -243,6 +243,10 @@ one. See [STREAMS.md](STREAMS.md); `examples/timeline` is the complete app.
 - `brazier.is_connected(ctx)`: `False` on the HTML render, `True` on the
   WebSocket mount.
 - `brazier.session_id(ctx)`: the Brazier session id, `Result(String, Nil)`.
+- `brazier.request_header(ctx, name)`: a header of that request (the page's,
+  then the WebSocket's upgrade), by its lowercase name. A client can send any
+  header, so read one for who the user is only behind a sign-in proxy that
+  every request passes and that sets it itself.
 
 `init` runs twice: once for the HTML render and once when the WebSocket
 connects. Effects returned from the HTML render are dropped, so a timer or a
