@@ -415,3 +415,40 @@ fn assert_nothing_more(
   let assert Error(Nil) = process.receive(transport_subject, 0)
   Nil
 }
+
+// --- navigation by an effect `init` started, before the connection joins ---
+
+/// The app of `nav_config`, whose `init` starts an effect that dispatches
+/// a navigation at once: the message is in the runtime's mailbox before
+/// the runtime has handled anything, as when an async effect of `init` (a
+/// request to a fast server) answers while the runtime is still starting.
+fn init_navigates_config(path: String) -> runtime.RuntimeConfig(Model, Msg) {
+  runtime.RuntimeConfig(..nav_config(), init: fn(_ctx) {
+    Ok(#(
+      Model,
+      effect.from(fn(dispatch) { dispatch(Go(kind: "replace", path:)) }),
+    ))
+  })
+}
+
+pub fn effect_of_init_navigates_the_connection_it_started_for_test() {
+  let transport_subject = process.new_subject()
+  let #(#(shutdown, navigation), logs) =
+    log_capture.capture(fn() {
+      let assert Ok(#(_on_event, shutdown)) =
+        runtime.start_and_connect(
+          init_navigates_config("/settings"),
+          ctx(),
+          "nav_init",
+          transport_subject,
+        )
+      #(shutdown, receive_navigation(transport_subject))
+    })
+  // The connection was registered as the runtime started, so the message
+  // finds it: the replace reaches the browser, and nothing says it had no
+  // connection to navigate.
+  let assert Ok(transport.SendReplaceNavigate(path: "/settings")) = navigation
+  let assert False =
+    log_capture.has(logs, level: "warning", containing: ["no connection"])
+  shutdown()
+}

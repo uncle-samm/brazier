@@ -425,7 +425,7 @@ pub fn start(
     "Starting a runtime outside the transport for "
       <> describe_uri(context.uri(ctx)),
   )
-  start_for(config, ctx, no_connection, None)
+  start_for(config, ctx, no_connection, None, None)
 }
 
 /// The `connection_id` telemetry label of work no connection caused (an
@@ -449,12 +449,24 @@ fn check_recovery_config(
   }
 }
 
-/// `start`, with the connection the mount span is reported for and the
-/// model recovered from the connection's join token, if any.
+/// The connection a runtime is started for, registered by the runtime's
+/// initialiser itself: before the runtime handles any message, so before
+/// the message of an effect that `init` or the initial route started.
+type FirstConnection {
+  FirstConnection(
+    conn_id: transport.ConnectionId,
+    subject: Subject(transport.InternalMessage),
+  )
+}
+
+/// `start`, with the connection the mount span is reported for, the
+/// connection to register as the runtime starts, if any, and the model
+/// recovered from the connection's join token, if any.
 fn start_for(
   config: RuntimeConfig(model, msg),
   ctx: Context,
   connection_id: String,
+  first: Option(FirstConnection),
   recovered: Option(Recovery(model)),
 ) -> Result(Subject(RuntimeMessage(msg)), error.BrazierError) {
   let page_uri = context.uri(ctx)
@@ -476,7 +488,9 @@ fn start_for(
         transport.page_route,
         "mount",
         connection_id,
-        fn() { start_actor(config, ctx, page_uri, connection_id, recovered) },
+        fn() {
+          start_actor(config, ctx, page_uri, connection_id, first, recovered)
+        },
       )
   }
 }
@@ -504,6 +518,7 @@ fn start_actor(
   ctx: Context,
   page_uri: Uri,
   connection_id: String,
+  first: Option(FirstConnection),
   recovered: Option(Recovery(model)),
 ) -> Result(Subject(RuntimeMessage(msg)), error.BrazierError) {
   let started_at = monotonic_time()
@@ -517,7 +532,7 @@ fn start_actor(
     Some(recovery) ->
       restore_mounted(recovery, mounted, page_uri, connection_id)
   })
-  spawn_actor(config, mounted, page_uri, started_at, connection_id)
+  spawn_actor(config, mounted, page_uri, started_at, connection_id, first)
 }
 
 /// Put the recovered model in place of the mounted one. `restore` is app
@@ -655,6 +670,7 @@ fn spawn_actor(
   page_uri: Uri,
   started_at: Int,
   connection_id: String,
+  first: Option(FirstConnection),
 ) -> Result(Subject(RuntimeMessage(msg)), error.BrazierError) {
   let Mounted(
     model: initial_model,
@@ -720,6 +736,15 @@ fn spawn_actor(
           held_stream_errors: held_stream_errors,
           live_join: None,
         )
+      // The connection the runtime is started for is registered here, not
+      // by a ClientConnected sent once the start returns: an effect started
+      // above can dispatch its message before such a send, and that
+      // message's navigation would then find no connection and be lost.
+      let state = case first {
+        Some(FirstConnection(conn_id:, subject: connection)) ->
+          register_connection(state, conn_id, connection)
+        None -> state
+      }
       log.debug("brazier.runtime", "Runtime initialising")
       // Trap exits so a stop caused by a linked process still reports
       // [brazier, runtime, stop] (see handle_exit). An untrappable `kill`
@@ -3590,14 +3615,10 @@ fn spawn_and_connect(
   error.BrazierError,
 ) {
   log.info("brazier.runtime", "Spawning runtime for " <> conn_id)
-  case start_for(config, ctx, conn_id, recovered) {
+  let first = Some(FirstConnection(conn_id:, subject: transport_subject))
+  case start_for(config, ctx, conn_id, first, recovered) {
     Ok(runtime_subject) -> {
-      // Register this connection with the new runtime
-      process.send(
-        runtime_subject,
-        ClientConnected(conn_id: conn_id, subject: transport_subject),
-      )
-      // Return per-connection event and shutdown handlers
+      // The runtime registered this connection as it started. Return per-connection event and shutdown handlers
       let on_event = fn(_cid: transport.ConnectionId, client_msg) {
         forward_client_message(
           runtime_subject,
