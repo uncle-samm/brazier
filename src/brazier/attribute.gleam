@@ -285,6 +285,37 @@ pub fn autofocus(on: Bool) -> Attribute(msg) {
   boolean("autofocus", on)
 }
 
+pub fn open(on: Bool) -> Attribute(msg) {
+  boolean("open", on)
+}
+
+pub fn autocomplete(value: String) -> Attribute(msg) {
+  attribute("autocomplete", value)
+}
+
+pub fn autocapitalize(value: String) -> Attribute(msg) {
+  attribute("autocapitalize", value)
+}
+
+pub fn inputmode(value: String) -> Attribute(msg) {
+  attribute("inputmode", value)
+}
+
+pub fn maxlength(length: Int) -> Attribute(msg) {
+  attribute("maxlength", int_to_string(length))
+}
+
+pub fn minlength(length: Int) -> Attribute(msg) {
+  attribute("minlength", int_to_string(length))
+}
+
+pub fn spellcheck(on: Bool) -> Attribute(msg) {
+  case on {
+    True -> attribute("spellcheck", "true")
+    False -> attribute("spellcheck", "false")
+  }
+}
+
 pub fn draggable(on: Bool) -> Attribute(msg) {
   case on {
     True -> attribute("draggable", "true")

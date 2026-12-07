@@ -3,6 +3,7 @@
 /// Programs run without a shell, so project paths and arguments cannot inject
 /// commands. A non-zero exit status is an `Error` carrying the program's
 /// combined output.
+import brazier/config
 import brazier/log
 import gleam/int
 import gleam/list
@@ -168,26 +169,38 @@ fn collect_warnings(lines: List(String), acc: List(Warning)) -> List(Warning) {
 }
 
 /// Bundle `entry` (relative to `cwd`) into one minified IIFE at `outfile`
-/// (relative to `cwd`) with the pinned esbuild.
+/// (relative to `cwd`) with esbuild. Uses the executable named in
+/// `BRAZIER_ESBUILD` when set (for container/CI environments with a
+/// preinstalled binary), otherwise invokes the pinned release via `npx`.
 pub fn esbuild_bundle(
   cwd: String,
   entry: String,
   outfile: String,
 ) -> Result(Nil, String) {
-  case
-    run(cwd, "npx", [
-      "--yes",
-      esbuild,
-      entry,
-      "--bundle",
-      "--format=iife",
-      "--minify",
-      "--log-level=warning",
-      "--outfile=" <> outfile,
-    ])
-  {
+  let bundle_args = [
+    entry,
+    "--bundle",
+    "--format=iife",
+    "--minify",
+    "--log-level=warning",
+    "--outfile=" <> outfile,
+  ]
+  let #(program, args) =
+    esbuild_command(config.get_env("BRAZIER_ESBUILD"), bundle_args)
+  case run(cwd, program, args) {
     Ok(_output) -> Ok(Nil)
     Error(reason) -> Error(reason)
+  }
+}
+
+@internal
+pub fn esbuild_command(
+  override: Option(String),
+  bundle_args: List(String),
+) -> #(String, List(String)) {
+  case option.map(override, string.trim) {
+    Some(binary) if binary != "" -> #(binary, bundle_args)
+    _ -> #("npx", ["--yes", esbuild, ..bundle_args])
   }
 }
 

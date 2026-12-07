@@ -166,6 +166,13 @@ pub fn cancel(token: Cancel) -> Effect(msg) {
   Effect(callbacks: [CancelKeyCallback(key: token.key)])
 }
 
+/// Cancel a keyed effect (`effect.keyed(key, ...)`) directly by its key:
+/// stops any running owned process or pending timer registered under `key`
+/// and invalidates its generation so any late completion is dropped.
+pub fn cancel_key(key: String) -> Effect(msg) {
+  Effect(callbacks: [CancelKeyCallback(key: key)])
+}
+
 /// Combine multiple effects into one. All will be executed.
 /// No ordering guarantees between effects in the batch.
 pub fn batch(effects: List(Effect(msg))) -> Effect(msg) {
@@ -411,8 +418,13 @@ pub fn background(callback: fn(fn(msg) -> Nil) -> Nil) -> Effect(msg) {
           None
         }
         False -> {
+          let log_ctx = log.current_context()
           let pid =
             spawn_owned(fn() {
+              case log_ctx {
+                [] -> Nil
+                fields -> log.context(fields)
+              }
               telemetry.effect_run_span("background", fn() {
                 callback(dispatch)
               })

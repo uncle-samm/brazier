@@ -240,25 +240,19 @@ pub fn start(config: AppConfig(state, msg)) -> Result(App, error.BrazierError) {
   }
 }
 
-/// Start a Brazier application under the root supervision tree (see the
-/// module documentation for the children and their restart semantics).
-/// The root supervisor is linked to the caller. This is the production
-/// entry point; stop it with `stop`.
-///
-/// The root starts empty and adds its children one by one
-/// (`brazier_app_sup`, as Ranch adds a listener to the running `ranch_sup`),
-/// so a child that cannot start is a returned error naming its cause, such
-/// as `"Supervision tree failed to start: cannot listen on port 4000:
-/// eaddrinuse (address already in use)"`. The children already started are
-/// stopped, and the caller's links are as they were: it is not killed, and
-/// one that traps exits gets no `EXIT` message.
-///
-/// Refuses to start when PubSub, the cluster manager, the session scope or
-/// the presence tracker already run on this node outside a tree: the tree must own them, or a
-/// crash of theirs would go unnoticed.
-pub fn start_supervised(
+type PreparedSupervised(state, msg) {
+  PreparedSupervised(
+    config: AppConfig(state, msg),
+    pubsub_child: supervision.ChildSpecification(Nil),
+    cluster_child: Option(supervision.ChildSpecification(Nil)),
+    presence_child: Option(supervision.ChildSpecification(Nil)),
+    listener_child: supervision.ChildSpecification(server.Listener),
+  )
+}
+
+fn prepare_supervised(
   config: AppConfig(state, msg),
-) -> Result(App, error.BrazierError) {
+) -> Result(PreparedSupervised(state, msg), error.BrazierError) {
   log.configure()
   // Refuse a variable set under its pre-rename name, and a weak secret,
   // before any process is started, so a failed start leaves nothing running.
@@ -266,11 +260,10 @@ pub fn start_supervised(
     brazier_config.framework_env_vars,
   ))
   use _ <- result.try(brazier_config.validate_secret_key(config.secret_key))
-  use Nil <- result.try(start_telemetry())
   use config <- result.try(apply_shutdown_timeout(config))
-  use Nil <- result.try(refuse_running_infrastructure(config))
   use pubsub_child <- result.try(
     pubsub.supervised(config.pubsub)
+    |> result.map(supervision.map_data(_, ignore))
     |> result.map_error(fn(reason) {
       config_error("Invalid PubSub configuration: " <> pubsub.describe(reason))
     }),
@@ -279,7 +272,7 @@ pub fn start_supervised(
     None -> Ok(None)
     Some(cluster_config) ->
       cluster.supervised(cluster_config, secret_key: config.secret_key)
-      |> result.map(Some)
+      |> result.map(fn(child) { Some(supervision.map_data(child, ignore)) })
       |> result.map_error(fn(reason) {
         config_error(
           "Invalid cluster configuration: " <> cluster.describe(reason),
@@ -290,7 +283,7 @@ pub fn start_supervised(
     None -> Ok(None)
     Some(watch) ->
       presence_watch.supervised(watch)
-      |> result.map(Some)
+      |> result.map(fn(child) { Some(supervision.map_data(child, ignore)) })
       |> result.map_error(fn(reason) {
         config_error(
           "Invalid presence configuration: " <> presence.describe(reason),
@@ -300,6 +293,27 @@ pub fn start_supervised(
   use listener_child <- result.try(
     transport.supervised(transport_config(config)),
   )
+  Ok(PreparedSupervised(
+    config: config,
+    pubsub_child: pubsub_child,
+    cluster_child: cluster_child,
+    presence_child: presence_child,
+    listener_child: listener_child,
+  ))
+}
+
+fn start_prepared(
+  prepared: PreparedSupervised(state, msg),
+) -> Result(App, error.BrazierError) {
+  let PreparedSupervised(
+    config:,
+    pubsub_child:,
+    cluster_child:,
+    presence_child:,
+    listener_child:,
+  ) = prepared
+  use Nil <- result.try(start_telemetry())
+  use Nil <- result.try(refuse_running_infrastructure(config))
   log_starting(config, "supervised")
 
   // The listener reports its port to this process on its first start only:
@@ -329,10 +343,10 @@ pub fn start_supervised(
   let children =
     option.values([
       Some(supervision.map_data(state_manager.table_owner_supervised(), ignore)),
-      Some(supervision.map_data(pubsub_child, ignore)),
-      option.map(cluster_child, supervision.map_data(_, ignore)),
+      Some(pubsub_child),
+      cluster_child,
       Some(supervision.map_data(session.registry_supervised(), ignore)),
-      option.map(presence_child, supervision.map_data(_, ignore)),
+      presence_child,
       Some(supervision.map_data(listener_child, ignore)),
     ])
 
@@ -372,6 +386,51 @@ pub fn start_supervised(
       Error(config_error("Supervision tree failed to start: " <> reason))
     }
   }
+}
+
+/// Build an OTP supervisor child specification for this Brazier application.
+///
+/// Validates configuration immediately (returning `Error` before any process
+/// starts) and starts Brazier's full `RestForOne` supervision tree (ETS table
+/// owner, PubSub, optional cluster/presence, session registry, HTTP/WebSocket
+/// listener) when the parent supervisor starts the child. Any sibling started
+/// after this child in the parent supervisor can rely on PubSub and stores
+/// already running.
+pub fn supervised(
+  config: AppConfig(state, msg),
+) -> Result(supervision.ChildSpecification(App), error.BrazierError) {
+  use prepared <- result.try(prepare_supervised(config))
+  Ok(
+    supervision.supervisor(fn() {
+      case start_prepared(prepared) {
+        Ok(app) -> Ok(actor.Started(pid: app.supervisor_pid, data: app))
+        Error(err) -> Error(actor.InitFailed(error.to_string(err)))
+      }
+    }),
+  )
+}
+
+/// Start a Brazier application under the root supervision tree (see the
+/// module documentation for the children and their restart semantics).
+/// The root supervisor is linked to the caller. This is the production
+/// entry point; stop it with `stop`.
+///
+/// The root starts empty and adds its children one by one
+/// (`brazier_app_sup`, as Ranch adds a listener to the running `ranch_sup`),
+/// so a child that cannot start is a returned error naming its cause, such
+/// as `"Supervision tree failed to start: cannot listen on port 4000:
+/// eaddrinuse (address already in use)"`. The children already started are
+/// stopped, and the caller's links are as they were: it is not killed, and
+/// one that traps exits gets no `EXIT` message.
+///
+/// Refuses to start when PubSub, the cluster manager, the session scope or
+/// the presence tracker already run on this node outside a tree: the tree must own them, or a
+/// crash of theirs would go unnoticed.
+pub fn start_supervised(
+  config: AppConfig(state, msg),
+) -> Result(App, error.BrazierError) {
+  use prepared <- result.try(prepare_supervised(config))
+  start_prepared(prepared)
 }
 
 /// Stop an application: shuts the tree down child by child in reverse
