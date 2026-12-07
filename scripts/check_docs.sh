@@ -54,8 +54,9 @@ if [ "$mode" = "samples" ] || [ "$mode" = "all" ]; then
     exit 1
   fi
   # --warnings-as-errors covers the sample package; also refuse any warning
-  # text in case a future Gleam reports some without failing.
-  if grep -q '^warning' "$log"; then
+  # text emitted while compiling `docs_check` in case a future Gleam reports
+  # some without failing (ignore deprecation warnings from upstream deps).
+  if awk '/^  Compiling docs_check$/ { in_pkg = 1; next } in_pkg && /^warning/ { found = 1 } END { exit !found }' "$log"; then
     cat "$log" >&2
     echo "docs-check: FAILED: the sample build printed warnings" >&2
     exit 1
