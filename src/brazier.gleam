@@ -75,6 +75,7 @@ import gleam/dynamic/decode
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/otp/supervision
 import gleam/result
 import gleam/uri.{type Uri}
 
@@ -602,6 +603,35 @@ pub fn notification_payload(
 }
 
 // ===== Start =====
+
+/// Build an OTP supervisor child specification for `app` listening on `port`.
+///
+/// Use this instead of `start` when embedding Brazier inside your own OTP
+/// supervision tree (for example, alongside background hubs or workers that
+/// publish to `brazier/store` or `brazier/pubsub`). Configuration, the client
+/// bundle, and the generated codec are validated before returning the child
+/// specification.
+pub fn supervised(
+  app: App(state, model, local, msg),
+  port: Int,
+) -> Result(supervision.ChildSpecification(Nil), error.BrazierError) {
+  log.configure()
+  let checked = {
+    use Nil <- result.try(require_client_bundle())
+    runtime.load_generated_codec()
+  }
+  case checked {
+    Error(err) -> {
+      log.error("brazier", error.to_string(err))
+      Error(err)
+    }
+    Ok(codec) -> {
+      use config <- result.try(to_config(app, codec, port))
+      use child <- result.map(application.supervised(config))
+      supervision.map_data(child, fn(_) { Nil })
+    }
+  }
+}
 
 /// Start the app on `port` under its supervision tree and block while it
 /// runs (`application.wait_forever`). It returns `Error` when the app cannot
