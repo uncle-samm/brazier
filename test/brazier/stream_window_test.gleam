@@ -940,3 +940,70 @@ pub fn describe_update_refusal_names_the_sizes_test() {
       1_048_576,
     ))
 }
+
+// --- Bulk scaling & deque order parity --------------------------------------
+
+fn range(from: Int, to: Int) -> List(Int) {
+  range_loop(to, from, [])
+}
+
+fn range_loop(current: Int, stop: Int, acc: List(Int)) -> List(Int) {
+  case current < stop {
+    True -> acc
+    False -> range_loop(current - 1, stop, [current, ..acc])
+  }
+}
+
+pub fn bulk_append_1000_and_slide_keeps_exact_order_test() {
+  let limit = last(1000)
+  let initial_ops =
+    range(0, 999)
+    |> list.map(fn(i) { insert(limit, "k" <> int.to_string(i), Back) })
+  let applied1 = apply(stream_window.new(keep_items: False), initial_ops)
+  let expected1 = range(0, 999) |> list.map(fn(i) { "k" <> int.to_string(i) })
+  assert keys_of(applied1.windows) == expected1
+  let delta1 = one_delta(applied1)
+  assert list.length(delta1.inserts) == 1000
+  assert delta1.deletes == []
+
+  // Append 250 more items onto the full KeepLast(1000) window: oldest 250
+  // trim in exact FIFO order and newest 250 land at indices 750..999.
+  let slide_ops =
+    range(1000, 1249)
+    |> list.map(fn(i) { insert(limit, "k" <> int.to_string(i), Back) })
+  let applied2 = apply(applied1.windows, slide_ops)
+  let expected2 =
+    range(250, 1249) |> list.map(fn(i) { "k" <> int.to_string(i) })
+  assert keys_of(applied2.windows) == expected2
+  let delta2 = one_delta(applied2)
+  assert delta2.deletes
+    == list.map(range(0, 249), fn(i) { "k" <> int.to_string(i) })
+  assert list.length(delta2.inserts) == 250
+  let assert [DeltaInsert(key: "k1000", at: 750, ..), ..] = delta2.inserts
+  let assert Ok(DeltaInsert(key: "k1249", at: 999, ..)) =
+    list.last(delta2.inserts)
+  Nil
+}
+
+pub fn bulk_prepend_into_full_keep_first_trims_back_in_order_test() {
+  let limit = first(200)
+  let initial = range(0, 199) |> list.map(fn(i) { "k" <> int.to_string(i) })
+  let windows = seeded(limit, initial)
+  let prepends =
+    range(1, 50)
+    |> list.map(fn(i) { insert(limit, "p" <> int.to_string(i), Front) })
+  let applied = apply(windows, prepends)
+  let expected_prefix =
+    range(1, 50)
+    |> list.reverse
+    |> list.map(fn(i) { "p" <> int.to_string(i) })
+  let expected_suffix =
+    range(0, 149) |> list.map(fn(i) { "k" <> int.to_string(i) })
+  assert keys_of(applied.windows)
+    == list.append(expected_prefix, expected_suffix)
+  let delta = one_delta(applied)
+  assert delta.deletes
+    == list.map(range(150, 199), fn(i) { "k" <> int.to_string(i) })
+  assert list.length(delta.inserts) == 50
+  Nil
+}

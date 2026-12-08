@@ -173,13 +173,23 @@ pub opaque type Windows {
   Windows(streams: Dict(String, Window), keep_items: Bool)
 }
 
+/// Double-ended queue of unique keys in display order (`front` head-first,
+/// `back` tail-first). Gives O(1) amortized push/pop at both ends so
+/// `insert_many`, `Reset`, and full-window sliding trims stay O(N) instead of
+/// O(N^2).
+type Deque {
+  Deque(front: List(String), back: List(String))
+}
+
+const empty_deque = Deque(front: [], back: [])
+
 type Window {
   Window(
     name: String,
     limit: Limit,
     /// In order, unique, at most `limit.count`.
-    keys: List(String),
-    /// `list.length(keys)`.
+    keys: Deque,
+    /// Number of keys in `keys`.
     size: Int,
     /// The keys, as a set.
     members: Set(String),
@@ -197,7 +207,8 @@ type Items {
 type Work {
   Work(
     window: Window,
-    old_keys: List(String),
+    old_keys: Deque,
+    old_size: Int,
     old_members: Set(String),
     /// Keys of the old window that left the window at some point.
     removed: Set(String),
@@ -218,7 +229,7 @@ pub fn new(keep_items keep_items: Bool) -> Windows {
 /// has used the stream.
 pub fn keys(windows: Windows, name: String) -> Result(List(String), Nil) {
   case dict.get(windows.streams, name) {
-    Ok(window) -> Ok(window.keys)
+    Ok(window) -> Ok(deque_to_list(window.keys))
     Error(Nil) -> Error(Nil)
   }
 }
@@ -243,7 +254,13 @@ pub fn key_count(windows: Windows) -> Int {
 pub fn emptied(windows: Windows) -> Windows {
   let streams =
     dict.map_values(windows.streams, fn(_, window) {
-      Window(..window, keys: [], size: 0, members: set.new(), items: NoItems)
+      Window(
+        ..window,
+        keys: empty_deque,
+        size: 0,
+        members: set.new(),
+        items: NoItems,
+      )
     })
   Windows(streams: streams, keep_items: False)
 }
@@ -311,8 +328,8 @@ pub fn snapshot(
       let deltas =
         list.filter_map(named, fn(entry) {
           let #(_, window) = entry
-          case window.keys {
-            [] -> Error(Nil)
+          case window.size {
+            0 -> Error(Nil)
             _ -> Ok(snapshot_delta(window))
           }
         })
@@ -790,7 +807,7 @@ fn work_for(
                 Window(
                   name: op.name,
                   limit: op.limit,
-                  keys: [],
+                  keys: empty_deque,
                   size: 0,
                   members: set.new(),
                   items: items,
@@ -806,6 +823,7 @@ fn start_work(window: Window) -> Work {
   Work(
     window: window,
     old_keys: window.keys,
+    old_size: window.size,
     old_members: window.members,
     removed: set.new(),
     touched: dict.new(),
@@ -863,7 +881,7 @@ fn apply_action(work: Work, action: Action) -> #(Work, Result(String, Nil)) {
           let window =
             Window(
               ..window,
-              keys: list.filter(window.keys, fn(other) { other != key }),
+              keys: deque_delete(window.keys, key),
               size: window.size - 1,
             )
           #(forget(Work(..work, window: window), key), Error(Nil))
@@ -877,7 +895,13 @@ fn apply_action(work: Work, action: Action) -> #(Work, Result(String, Nil)) {
         NoItems -> NoItems
       }
       let window =
-        Window(..window, keys: [], size: 0, members: set.new(), items: emptied)
+        Window(
+          ..window,
+          keys: empty_deque,
+          size: 0,
+          members: set.new(),
+          items: emptied,
+        )
       let work = Work(..work, window: window, touched: dict.new(), reset: True)
       let work =
         list.fold(items, work, fn(work, item) {
@@ -917,24 +941,25 @@ fn place(work: Work, key: String, json: String, at: End) -> Work {
   }
   case full, window.limit.keep, at {
     False, _, Back ->
-      Work(..work, window: added(list.append(window.keys, [key])))
-    False, _, Front -> Work(..work, window: added([key, ..window.keys]))
+      Work(..work, window: added(deque_push_back(window.keys, key)))
+    False, _, Front ->
+      Work(..work, window: added(deque_push_front(window.keys, key)))
     // A full window keeps its first items: an append is trimmed at once.
     True, First, Back -> Work(..work, trimmed: work.trimmed + 1)
     // A full window keeps its last items: a prepend is trimmed at once.
     True, Last, Front -> Work(..work, trimmed: work.trimmed + 1)
     True, Last, Back -> {
       // Invariant: a full window holds `limit.count` >= 1 keys.
-      let assert [dropped, ..kept] = window.keys
+      let assert Ok(#(dropped, kept)) = deque_pop_front(window.keys)
         as "brazier/internal/stream_window: a full window has no first key"
-      let grown = added(list.append(kept, [key]))
+      let grown = added(deque_push_back(kept, key))
       trim(Work(..work, window: Window(..grown, size: grown.size - 1)), dropped)
     }
     True, First, Front -> {
       // Invariant: a full window holds `limit.count` >= 1 keys.
-      let assert Ok(dropped) = list.last(window.keys)
+      let assert Ok(#(dropped, kept)) = deque_pop_back(window.keys)
         as "brazier/internal/stream_window: a full window has no last key"
-      let grown = added([key, ..list.take(window.keys, window.size - 1)])
+      let grown = added(deque_push_front(kept, key))
       trim(Work(..work, window: Window(..grown, size: grown.size - 1)), dropped)
     }
   }
@@ -976,13 +1001,11 @@ fn put(items: Items, key: String, json: String) -> Items {
 /// client's window does not change.
 fn finish(work: Work) -> #(Window, Result(Change, Nil)) {
   let window = work.window
-  assert_window(window)
-  let indexed = list.index_map(window.keys, fn(key, index) { #(key, index) })
-  let #(delta, updated) = case work.reset {
+  let #(delta, updated, counted_size) = case work.reset {
     True -> {
-      let inserts =
-        list.map(indexed, fn(entry) {
-          DeltaInsert(key: entry.0, at: entry.1, json: latest(work, entry.0))
+      let #(inserts_rev, count) =
+        deque_fold_indexed(window.keys, [], fn(acc, key, index) {
+          [DeltaInsert(key: key, at: index, json: latest(work, key)), ..acc]
         })
       #(
         Delta(
@@ -990,50 +1013,71 @@ fn finish(work: Work) -> #(Window, Result(Change, Nil)) {
           limit: window.limit,
           reset: True,
           deletes: [],
-          inserts: inserts,
+          inserts: list.reverse(inserts_rev),
         ),
         0,
+        count,
       )
     }
     False -> {
-      let deletes =
-        list.filter(work.old_keys, fn(key) { set.contains(work.removed, key) })
-      let #(inserts, updated) =
-        list.fold(indexed, #([], 0), fn(acc, entry) {
-          let #(inserts, updated) = acc
-          let #(key, index) = entry
-          let stable =
-            set.contains(work.old_members, key)
-            && !set.contains(work.removed, key)
-          case stable, dict.get(work.touched, key) {
-            True, Ok(json) -> #(
-              [DeltaInsert(key: key, at: index, json: json), ..inserts],
-              updated + 1,
-            )
-            True, Error(Nil) -> #(inserts, updated)
-            False, _ -> #(
-              [
-                DeltaInsert(key: key, at: index, json: latest(work, key)),
-                ..inserts
-              ],
-              updated,
-            )
+      case dict.is_empty(work.touched) && set.is_empty(work.removed) {
+        True -> #(
+          Delta(
+            name: window.name,
+            limit: window.limit,
+            reset: False,
+            deletes: [],
+            inserts: [],
+          ),
+          0,
+          deque_length(window.keys),
+        )
+        False -> {
+          let deletes = case set.is_empty(work.removed) {
+            True -> []
+            False ->
+              deque_filter(work.old_keys, fn(key) {
+                set.contains(work.removed, key)
+              })
           }
-        })
-      #(
-        Delta(
-          name: window.name,
-          limit: window.limit,
-          reset: False,
-          deletes: deletes,
-          inserts: list.reverse(inserts),
-        ),
-        updated,
-      )
+          let #(#(inserts_rev, updated), count) =
+            deque_fold_indexed(window.keys, #([], 0), fn(acc, key, index) {
+              let #(inserts, updated) = acc
+              let stable =
+                set.contains(work.old_members, key)
+                && !set.contains(work.removed, key)
+              case stable, dict.get(work.touched, key) {
+                True, Ok(json) -> #(
+                  [DeltaInsert(key: key, at: index, json: json), ..inserts],
+                  updated + 1,
+                )
+                True, Error(Nil) -> #(inserts, updated)
+                False, _ -> #(
+                  [
+                    DeltaInsert(key: key, at: index, json: latest(work, key)),
+                    ..inserts
+                  ],
+                  updated,
+                )
+              }
+            })
+          #(
+            Delta(
+              name: window.name,
+              limit: window.limit,
+              reset: False,
+              deletes: deletes,
+              inserts: list.reverse(inserts_rev),
+            ),
+            updated,
+            count,
+          )
+        }
+      }
     }
   }
-  let old_size = list.length(work.old_keys)
-  assert_delta(delta, old_size, window.size, updated)
+  assert_window(window, counted_size)
+  assert_delta(delta, work.old_size, window.size, updated)
   case delta.reset, delta.deletes, delta.inserts {
     False, [], [] -> #(window, Error(Nil))
     _, _, _ -> #(
@@ -1056,20 +1100,139 @@ fn snapshot_delta(window: Window) -> Delta {
   // Invariant: `snapshot` is only reached for windows that keep items.
   let assert Kept(items) = window.items
     as "brazier/internal/stream_window: snapshot of a window without items"
-  let inserts =
-    list.index_map(window.keys, fn(key, index) {
+  let #(inserts_rev, _) =
+    deque_fold_indexed(window.keys, [], fn(acc, key, index) {
       // Invariant: a kept window holds the JSON of every key in it.
       let assert Ok(json) = dict.get(items, key)
         as "brazier/internal/stream_window: a kept key has no JSON"
-      DeltaInsert(key: key, at: index, json: json)
+      [DeltaInsert(key: key, at: index, json: json), ..acc]
     })
   Delta(
     name: window.name,
     limit: window.limit,
     reset: True,
     deletes: [],
-    inserts: inserts,
+    inserts: list.reverse(inserts_rev),
   )
+}
+
+// --- Deque ------------------------------------------------------------------
+
+fn deque_push_front(deque: Deque, key: String) -> Deque {
+  Deque(front: [key, ..deque.front], back: deque.back)
+}
+
+fn deque_push_back(deque: Deque, key: String) -> Deque {
+  Deque(front: deque.front, back: [key, ..deque.back])
+}
+
+fn deque_pop_front(deque: Deque) -> Result(#(String, Deque), Nil) {
+  case deque.front {
+    [head, ..rest] -> Ok(#(head, Deque(front: rest, back: deque.back)))
+    [] ->
+      case list.reverse(deque.back) {
+        [head, ..rest] -> Ok(#(head, Deque(front: rest, back: [])))
+        [] -> Error(Nil)
+      }
+  }
+}
+
+fn deque_pop_back(deque: Deque) -> Result(#(String, Deque), Nil) {
+  case deque.back {
+    [head, ..rest] -> Ok(#(head, Deque(front: deque.front, back: rest)))
+    [] ->
+      case list.reverse(deque.front) {
+        [head, ..rest] -> Ok(#(head, Deque(front: [], back: rest)))
+        [] -> Error(Nil)
+      }
+  }
+}
+
+/// Remove a unique key from `deque`, stopping without walking `back` when it
+/// was found in `front`.
+fn deque_delete(deque: Deque, key: String) -> Deque {
+  case remove_first(deque.front, key, []) {
+    #(True, front) -> Deque(front: front, back: deque.back)
+    #(False, _) -> {
+      let #(_, back) = remove_first(deque.back, key, [])
+      Deque(front: deque.front, back: back)
+    }
+  }
+}
+
+fn remove_first(
+  items: List(String),
+  target: String,
+  acc: List(String),
+) -> #(Bool, List(String)) {
+  case items {
+    [] -> #(False, list.reverse(acc))
+    [head, ..rest] if head == target -> #(True, reverse_prepend(acc, rest))
+    [head, ..rest] -> remove_first(rest, target, [head, ..acc])
+  }
+}
+
+fn reverse_prepend(prefix_rev: List(a), tail: List(a)) -> List(a) {
+  case prefix_rev {
+    [] -> tail
+    [head, ..rest] -> reverse_prepend(rest, [head, ..tail])
+  }
+}
+
+fn deque_to_list(deque: Deque) -> List(String) {
+  case deque.back {
+    [] -> deque.front
+    back -> list.append(deque.front, list.reverse(back))
+  }
+}
+
+fn deque_length(deque: Deque) -> Int {
+  list.length(deque.front) + list.length(deque.back)
+}
+
+fn deque_filter(deque: Deque, keep: fn(String) -> Bool) -> List(String) {
+  let front_kept = list.filter(deque.front, keep)
+  case deque.back {
+    [] -> front_kept
+    back -> {
+      let back_kept =
+        list.fold(back, [], fn(acc, key) {
+          case keep(key) {
+            True -> [key, ..acc]
+            False -> acc
+          }
+        })
+      case front_kept {
+        [] -> back_kept
+        _ -> list.append(front_kept, back_kept)
+      }
+    }
+  }
+}
+
+fn deque_fold_indexed(
+  deque: Deque,
+  initial: a,
+  step: fn(a, String, Int) -> a,
+) -> #(a, Int) {
+  let #(acc, index) = fold_list_indexed(deque.front, initial, 0, step)
+  case deque.back {
+    [] -> #(acc, index)
+    back -> fold_list_indexed(list.reverse(back), acc, index, step)
+  }
+}
+
+fn fold_list_indexed(
+  items: List(String),
+  acc: a,
+  index: Int,
+  step: fn(a, String, Int) -> a,
+) -> #(a, Int) {
+  case items {
+    [] -> #(acc, index)
+    [head, ..rest] ->
+      fold_list_indexed(rest, step(acc, head, index), index + 1, step)
+  }
 }
 
 // --- Invariants -------------------------------------------------------------
@@ -1087,8 +1250,8 @@ fn assert_limits(limits: Limits) -> Nil {
 
 /// The window holds at most its limit of unique keys, and its items (when
 /// kept) are exactly its keys'.
-fn assert_window(window: Window) -> Nil {
-  let assert True = window.size == list.length(window.keys)
+fn assert_window(window: Window, counted_size: Int) -> Nil {
+  let assert True = window.size == counted_size
     as "brazier/internal/stream_window: window size differs from its key count"
   let assert True = window.size <= window.limit.count
     as "brazier/internal/stream_window: window holds more keys than its limit"
@@ -1123,10 +1286,16 @@ fn assert_delta(
     })
   let assert Ok(_) = ascending
     as "brazier/internal/stream_window: delta insert indexes are out of range or not ascending"
-  let deletes = list.length(delta.deletes)
-  let assert True =
-    deletes <= old_size && set.size(set.from_list(delta.deletes)) == deletes
-    as "brazier/internal/stream_window: delta deletes are not unique keys of the old window"
+  let deletes = case delta.deletes {
+    [] -> 0
+    list_deletes -> {
+      let count = list.length(list_deletes)
+      let assert True =
+        count <= old_size && set.size(set.from_list(list_deletes)) == count
+        as "brazier/internal/stream_window: delta deletes are not unique keys of the old window"
+      count
+    }
+  }
   let landed = list.length(delta.inserts) - updated
   let assert True = case delta.reset {
     True -> deletes == 0 && landed == new_size

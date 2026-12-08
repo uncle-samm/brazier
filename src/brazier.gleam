@@ -685,7 +685,7 @@ pub fn to_config(
   use secret_key <- result.try(require_secret_key(app.secret_key))
   let sync = app.sync
   let init_local = local.init(app.local)
-  let encode_model = fn(state) { codec.encode_model(sync(state)) }
+  let encode_model = runtime.memoize_sync_encoder(sync, codec.encode_model)
   Ok(application.AppConfig(
     port: port,
     init: app.init,
