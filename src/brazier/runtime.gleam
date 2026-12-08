@@ -271,6 +271,9 @@ pub type RuntimeState(model, msg) {
     dynamic_subscriptions: Option(fn(model) -> List(String)),
     /// Cached client-visible model JSON for diffing.
     cached_model: CachedModelState,
+    /// Exact Erlang term of `model` when `cached_model` was last populated,
+    /// used to skip `model_encoder` and JSON diffing in O(1) when unchanged.
+    cached_model_term: Option(Dynamic),
     /// The session's presence watcher, when the app has presence.
     presence: Option(presence_watch.Watcher(model)),
     /// Native monotonic time the runtime started, for its uptime.
@@ -731,6 +734,7 @@ fn spawn_actor(
   let result =
     actor.new_with_initialiser(5000, fn(subject) {
       log.context(log_context)
+      enable_sync_encoder_cache()
       // Presence first: a refused tracking fails the start before any
       // effect runs.
       use watcher <- result.try(start_presence(
@@ -779,6 +783,7 @@ fn spawn_actor(
           current_subscriptions: [],
           dynamic_subscriptions: config.dynamic_subscriptions,
           cached_model: NoCache,
+          cached_model_term: None,
           presence: watcher,
           started_at: started_at,
           title: config.title,
@@ -1179,8 +1184,7 @@ fn handle_message(
 
     EffectDispatched(msg) -> {
       log.debug("brazier.runtime", "Effect dispatched a message")
-      let #(state, _changed) = run_update_for(state, msg, None, None)
-      actor.continue(state)
+      actor.continue(run_effect_message(state, msg))
     }
 
     EffectDispatchedKeyed(key, generation, msg) -> {
@@ -1190,8 +1194,7 @@ fn handle_message(
             "brazier.runtime",
             "Keyed effect dispatched for key " <> key,
           )
-          let #(state, _changed) = run_update_for(state, msg, None, None)
-          actor.continue(state)
+          actor.continue(run_effect_message(state, msg))
         }
         False -> {
           log.debug(
@@ -1212,6 +1215,7 @@ fn handle_message(
     Shutdown -> {
       log.info("brazier.runtime", "Runtime shutting down")
       telemetry.runtime_stop(monotonic_time() - state.started_at, "shutdown")
+      clear_sync_encoder_cache()
       stop_listener(state.listener_subject)
       stop_effect_processes()
       case state.presence {
@@ -1355,18 +1359,19 @@ fn forget_connection(
     Error(Nil) -> Nil
   }
   let joined = set.delete(state.joined, conn_id)
-  RuntimeState(
-    ..state,
-    connections: dict.delete(state.connections, conn_id),
-    owner_monitors: dict.delete(state.owner_monitors, conn_id),
-    joined: joined,
-    client_acks: dict.delete(state.client_acks, conn_id),
-    cached_model: case set.is_empty(joined) {
-      True -> NoCache
-      False -> state.cached_model
-    },
-    streams: stream_session.forget(state.streams, conn_id),
-  )
+  let state =
+    RuntimeState(
+      ..state,
+      connections: dict.delete(state.connections, conn_id),
+      owner_monitors: dict.delete(state.owner_monitors, conn_id),
+      joined: joined,
+      client_acks: dict.delete(state.client_acks, conn_id),
+      streams: stream_session.forget(state.streams, conn_id),
+    )
+  case set.is_empty(joined) {
+    True -> clear_cached_model(state)
+    False -> state
+  }
 }
 
 fn warn_client_ops(
@@ -2249,6 +2254,207 @@ fn log_path(path: String) -> String {
   log_path.describe(path)
 }
 
+/// Maximum consecutive queued effect messages drained and coalesced into one
+/// broadcast during a burst. Bounds a single turn so client events and shutdown
+/// messages never wait indefinitely.
+const max_effect_burst = 64
+
+/// Run an `EffectDispatched` (or current `EffectDispatchedKeyed`) message.
+/// When connections are joined and additional consecutive effect messages are
+/// already queued at the head of this actor's mailbox, drain and apply them
+/// before broadcasting once so burst streaming emits one diff and one frame.
+/// Never reorders past any non-effect message, and never adds latency when the
+/// mailbox has no queued burst.
+fn run_effect_message(
+  state: RuntimeState(model, msg),
+  first_msg: msg,
+) -> RuntimeState(model, msg) {
+  case set.is_empty(state.joined) {
+    True -> {
+      let #(state, _changed) = run_update_for(state, first_msg, None, None)
+      state
+    }
+    False -> {
+      let #(new_model, first_effects) = state.update(state.model, first_msg)
+      let #(first_ops, first_effects) = effect.take_stream_ops(first_effects)
+      let next_state = RuntimeState(..state, model: new_model)
+      case drain_queued_effects(state.self, max_effect_burst) {
+        [] -> {
+          let #(state, _changed) =
+            broadcast_model(next_state, event_label(first_msg), None, first_ops)
+          run_effects_with_context(
+            first_effects,
+            state.self,
+            None,
+            state.connections,
+          )
+          reconcile_subscriptions(state)
+        }
+        queued -> {
+          run_effects_with_context(
+            first_effects,
+            next_state.self,
+            None,
+            next_state.connections,
+          )
+          run_effect_burst(next_state, first_msg, first_ops, queued)
+        }
+      }
+    }
+  }
+}
+
+/// Apply the contiguous prefix of queued effect messages `queued` after
+/// `first_msg` (filtering stale keyed effects), flushing stream ops early if
+/// combining would exceed `ops_max_per_update`, then run one broadcast and one
+/// subscription reconciliation.
+fn run_effect_burst(
+  state: RuntimeState(model, msg),
+  first_msg: msg,
+  first_ops: List(stream_op.Op),
+  queued: List(RuntimeMessage(msg)),
+) -> RuntimeState(model, msg) {
+  let ops_limit = stream_session.ops_max_per_update(state.streams)
+  let first_count = stream_window.op_count(first_ops)
+  let first_acc = case first_ops {
+    [] -> []
+    _ -> [first_ops]
+  }
+  let #(state, acc_ops, _acc_count, coalesced) =
+    list.fold(queued, #(state, first_acc, first_count, 1), fn(acc, runtime_msg) {
+      let #(acc_state, acc_ops, acc_count, count) = acc
+      case take_live_effect_msg(runtime_msg) {
+        Error(Nil) -> acc
+        Ok(msg) -> {
+          let #(next_state, ops) = run_effect_step(acc_state, msg)
+          let next_count = stream_window.op_count(ops)
+          case acc_count > 0 && acc_count + next_count > ops_limit {
+            True -> {
+              // Flush the ops accumulated before `msg` under the state prior
+              // to `msg`, then keep `msg`'s model and ops for the final flush.
+              let #(flushed, _changed) =
+                broadcast_model(
+                  acc_state,
+                  "batch",
+                  None,
+                  list.flatten(list.reverse(acc_ops)),
+                )
+              let next_acc = case ops {
+                [] -> []
+                _ -> [ops]
+              }
+              #(
+                RuntimeState(..flushed, model: next_state.model),
+                next_acc,
+                next_count,
+                count + 1,
+              )
+            }
+            False -> {
+              let next_acc = case ops {
+                [] -> acc_ops
+                _ -> [ops, ..acc_ops]
+              }
+              #(next_state, next_acc, acc_count + next_count, count + 1)
+            }
+          }
+        }
+      }
+    })
+  let label = case coalesced {
+    1 -> event_label(first_msg)
+    _ -> "batch"
+  }
+  let #(state, _changed) =
+    broadcast_model(state, label, None, list.flatten(list.reverse(acc_ops)))
+  reconcile_subscriptions(state)
+}
+
+fn run_effect_step(
+  state: RuntimeState(model, msg),
+  msg: msg,
+) -> #(RuntimeState(model, msg), List(stream_op.Op)) {
+  let #(new_model, effects) = state.update(state.model, msg)
+  let #(stream_ops, effects) = effect.take_stream_ops(effects)
+  run_effects_with_context(effects, state.self, None, state.connections)
+  #(RuntimeState(..state, model: new_model), stream_ops)
+}
+
+fn take_live_effect_msg(runtime_msg: RuntimeMessage(msg)) -> Result(msg, Nil) {
+  case runtime_msg {
+    EffectDispatched(msg) -> Ok(msg)
+    EffectDispatchedKeyed(key, generation, msg) ->
+      case effect.is_current_key_generation(key, generation) {
+        True -> Ok(msg)
+        False -> {
+          log.debug(
+            "brazier.runtime",
+            "Dropping stale keyed effect for key " <> key,
+          )
+          Error(Nil)
+        }
+      }
+    _ -> Error(Nil)
+  }
+}
+
+fn set_cached_model(
+  state: RuntimeState(model, msg),
+  snapshot: patch.Snapshot,
+) -> RuntimeState(model, msg) {
+  RuntimeState(
+    ..state,
+    cached_model: FullModelCache(snapshot),
+    cached_model_term: Some(to_dynamic(state.model)),
+  )
+}
+
+fn clear_cached_model(
+  state: RuntimeState(model, msg),
+) -> RuntimeState(model, msg) {
+  clear_sync_encoder_cache()
+  RuntimeState(..state, cached_model: NoCache, cached_model_term: None)
+}
+
+/// Wrap `sync` and `encode` so that inside a runtime actor, when `sync(state)`
+/// is identical (`=:=`) to the previously encoded synced model, the cached JSON
+/// binary is returned without running `encode`.
+@internal
+pub fn memoize_sync_encoder(
+  sync: fn(state) -> model,
+  encode: fn(model) -> String,
+) -> fn(state) -> String {
+  log.debug(
+    "brazier.runtime",
+    "Wrapping model encoder with per-runtime sync cache",
+  )
+  memoize_sync_encoder_ffi(sync, encode)
+}
+
+@external(erlang, "brazier_runtime_ffi", "memoize_sync_encoder")
+fn memoize_sync_encoder_ffi(
+  sync: fn(state) -> model,
+  encode: fn(model) -> String,
+) -> fn(state) -> String
+
+@external(erlang, "brazier_runtime_ffi", "terms_equal")
+fn terms_equal(a: Dynamic, b: Dynamic) -> Bool
+
+@external(erlang, "brazier_runtime_ffi", "to_dynamic")
+fn to_dynamic(value: a) -> Dynamic
+
+@external(erlang, "brazier_runtime_ffi", "enable_sync_encoder_cache")
+fn enable_sync_encoder_cache() -> Nil
+
+@external(erlang, "brazier_runtime_ffi", "clear_sync_encoder_cache")
+fn clear_sync_encoder_cache() -> Nil
+
+@external(erlang, "brazier_runtime_ffi", "drain_queued_effects")
+fn drain_queued_effects(
+  subject: Subject(RuntimeMessage(msg)),
+  limit: Int,
+) -> List(RuntimeMessage(msg))
+
 /// Run the update cycle: update model → broadcast the client-visible change
 /// → run effects → reconcile subscriptions. Returns whether a patch or
 /// model_sync was broadcast.
@@ -2607,7 +2813,7 @@ fn model_not_sent(
   targets: List(transport.ConnectionId),
   reason: String,
 ) -> RuntimeState(model, msg) {
-  let state = RuntimeState(..state, cached_model: NoCache)
+  let state = clear_cached_model(state)
   send_to_targets(state, targets, fn(_conn_id) {
     transport.SendError(reason: reason)
   })
@@ -2700,7 +2906,7 @@ fn broadcast_model(
         "brazier.runtime",
         "No joined connections; nothing to broadcast",
       )
-      #(RuntimeState(..state, cached_model: NoCache), False)
+      #(clear_cached_model(state), False)
     }
     _ ->
       telemetry.runtime_render_span(
@@ -3112,6 +3318,28 @@ fn broadcast_to(
   targets: List(transport.ConnectionId),
   update: stream_session.Update,
 ) -> #(RuntimeState(model, msg), Bool, Int) {
+  case state.cached_model, state.cached_model_term {
+    FullModelCache(_snapshot), Some(prev) ->
+      case terms_equal(prev, to_dynamic(state.model)) {
+        True -> {
+          log.debug(
+            "brazier.runtime",
+            "Model unchanged (exact term match), skipping encode and broadcast",
+          )
+          let #(state, sent) = send_stream_only(state, targets, update)
+          #(state, sent, 0)
+        }
+        False -> broadcast_encoded(state, targets, update)
+      }
+    _, _ -> broadcast_encoded(state, targets, update)
+  }
+}
+
+fn broadcast_encoded(
+  state: RuntimeState(model, msg),
+  targets: List(transport.ConnectionId),
+  update: stream_session.Update,
+) -> #(RuntimeState(model, msg), Bool, Int) {
   let model_json = state.model_encoder(state.model)
   let model_bytes = string.byte_size(model_json)
   case check_model_size(model_bytes, "broadcast") {
@@ -3129,18 +3357,16 @@ fn broadcast_to(
         }
         Unchanged(snapshot) -> {
           log.debug("brazier.runtime", "Model unchanged, skipping broadcast")
-          let state =
-            RuntimeState(..state, cached_model: FullModelCache(snapshot))
+          let state = set_cached_model(state, snapshot)
           let #(state, sent) = send_stream_only(state, targets, update)
           #(state, sent, 0)
         }
         Changed(ops_json, snapshot) -> {
           let revision = state.revision + 1
           let state =
-            RuntimeState(
-              ..state,
-              revision: revision,
-              cached_model: FullModelCache(snapshot),
+            set_cached_model(
+              RuntimeState(..state, revision: revision),
+              snapshot,
             )
           log.debug(
             "brazier.runtime",
@@ -3209,6 +3435,25 @@ fn send_model_sync_to(
   context: String,
   frames: fn(transport.ConnectionId) -> String,
 ) -> #(RuntimeState(model, msg), Bool) {
+  case state.cached_model, state.cached_model_term {
+    FullModelCache(snapshot), Some(prev) ->
+      case terms_equal(prev, to_dynamic(state.model)) {
+        True -> #(
+          send_snapshot_to(state, targets, snapshot, context, frames),
+          True,
+        )
+        False -> encode_and_send_model_sync(state, targets, context, frames)
+      }
+    _, _ -> encode_and_send_model_sync(state, targets, context, frames)
+  }
+}
+
+fn encode_and_send_model_sync(
+  state: RuntimeState(model, msg),
+  targets: List(transport.ConnectionId),
+  context: String,
+  frames: fn(transport.ConnectionId) -> String,
+) -> #(RuntimeState(model, msg), Bool) {
   let model_json = state.model_encoder(state.model)
   case check_model_size(string.byte_size(model_json), context) {
     TooLarge(size) -> #(model_too_large(state, targets, size, context), False)
@@ -3238,7 +3483,7 @@ fn send_snapshot_to(
   let model_json = patch.snapshot_json(snapshot)
   // The cache is set first: a connection forgotten below that leaves none
   // joined drops it again (`forget_connection`).
-  let state = RuntimeState(..state, cached_model: FullModelCache(snapshot))
+  let state = set_cached_model(state, snapshot)
   let state =
     send_to_targets(state, targets, fn(conn_id) {
       transport.SendModelSync(
@@ -3971,6 +4216,7 @@ fn listener_loop(listener: Listener(msg), subscriptions: Set(String)) -> Nil {
       listener.command_subject,
       listener.owner_monitor,
       60_000,
+      option.is_some(listener.on_notification),
     )
   {
     CommandReceived(SubscribeTo(topic)) ->
@@ -4123,6 +4369,7 @@ fn receive_with_commands(
   subject: Subject(ListenerCommand),
   owner_monitor: process.Monitor,
   timeout: Int,
+  match_payload: Bool,
 ) -> ListenerReceiveResult
 
 /// Record, in the runtime's process dictionary, the connections that

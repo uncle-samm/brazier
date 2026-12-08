@@ -39,11 +39,29 @@ globalThis.setTimeout = (fn, ms) => addTimer(fn, ms, null);
 globalThis.clearTimeout = removeTimer;
 globalThis.setInterval = (fn, ms) => addTimer(fn, ms, ms);
 globalThis.clearInterval = removeTimer;
-// The client renders when an event is handled, never on an animation frame
-// (frames do not run in background tabs).
-globalThis.requestAnimationFrame = () => {
-  throw new Error("the client must not wait for an animation frame");
-};
+// Controllable animation-frame queue: server-pushed patches and stream updates
+// coalesce into one requestAnimationFrame, while local DOM events render
+// synchronously without scheduling a frame.
+let rafQueue = [];
+let rafSeq = 0;
+function installRaf() {
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = ++rafSeq;
+    rafQueue.push({ id, fn });
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    rafQueue = rafQueue.filter((r) => r.id !== id);
+  };
+}
+installRaf();
+function flushRaf() {
+  while (rafQueue.length > 0) {
+    const batch = rafQueue;
+    rafQueue = [];
+    for (const entry of batch) entry.fn();
+  }
+}
 // The User Timing timeline, on the fake clock: entries stay until cleared,
 // as in a browser, and `measureObservers` stand in for a PerformanceObserver
 // (each is handed every measure as it is made).
@@ -453,7 +471,12 @@ function createElement(tag) {
   const el = new FakeElement(tag);
   if (tag === "template") {
     el.content = new FakeElement("#fragment", 11);
-    Object.defineProperty(el, "innerHTML", { set: (html) => parseInto(el.content, html) });
+    Object.defineProperty(el, "innerHTML", {
+      set: (html) => {
+        el.content = new FakeElement("#fragment", 11);
+        parseInto(el.content, html);
+      },
+    });
   }
   return el;
 }
@@ -615,6 +638,8 @@ const TEST_BUNDLE_URL = "http://localhost/brazier_client_" + TEST_BUILD + ".js";
 
 function freshGlobals(options = {}) {
   timers = [];
+  rafQueue = [];
+  installRaf();
   sockets = [];
   logs = [];
   reloads = 0;
@@ -677,6 +702,7 @@ function freshGlobals(options = {}) {
   globalThis.Element = FakeElement;
   globalThis.document = {
     readyState: "complete",
+    visibilityState: options.visibilityState ?? "visible",
     activeElement: null,
     // The script being evaluated: the bundle the server rendered, unless a
     // scenario loads it from another URL (scriptSrc) or from no script
@@ -689,6 +715,7 @@ function freshGlobals(options = {}) {
       documentListeners.push({ name, fn, capture: opt === true || (typeof opt === "object" && opt.capture === true) });
     },
     createElement,
+    createDocumentFragment: () => new FakeElement("#fragment", 11),
   };
   globalThis.window = {
     location: globalThis.location,
@@ -735,6 +762,7 @@ function sync(socket, version, model, ackClock = 0, streams = []) {
 }
 function patch(socket, version, ops, ackClock = 0, streams = []) {
   socket.deliver(frame({ type: "patch", ops, version, ack_clock: ackClock }, streams));
+  flushRaf();
 }
 function event(clockValue) {
   return { type: "event", name: "click", handler_id: "h", data: "{}", target_path: "0", clock: clockValue };
@@ -856,6 +884,7 @@ scenario("the deliver-frame test seam hands text to the socket's handler, and re
   assert.throws(() => deliver(undefined), /got undefined/);
   // A forged frame takes the same path as one from the server.
   assert.equal(deliver(JSON.stringify({ type: "patch", ops: [{ op: "replace", path: "/count", value: 7 }], version: 1, ack_clock: 0, streams: [] })), FakeWebSocket.OPEN);
+  flushRaf();
   assert.equal(el('[data-brazier-on-click="0.0"]').textContent, "7", "the delivered patch is rendered");
   // Text that is not JSON is the protocol error a server frame would be.
   deliver("{not json");
@@ -3615,6 +3644,213 @@ scenario("stream_names with a name repeated, empty or not a string throws at sta
     assert.throws(() => runtime.start(makeApp(streamsApp({ streams }))), message);
     assert.equal(sockets.length, 0, "no connection");
   }
+});
+
+// === Coalescing, stream scaling & zero-clone renderedAttrs ===
+
+scenario("multiple server patches in one animation frame coalesce into one decode and one render", async () => {
+  await loadRuntime({ view: counterView });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { count: 0 });
+  assert.equal(renders, 1);
+  assert.equal(decoded.length, 1);
+
+  // Deliver 10 patches without advancing the animation frame.
+  for (let v = 1; v <= 10; v++) {
+    s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: v }], version: v, ack_clock: 0, streams: [] });
+  }
+  assert.equal(rafQueue.length, 1, "only one requestAnimationFrame scheduled for 10 patches");
+  assert.equal(renders, 1, "no intermediate render ran before the animation frame");
+  assert.equal(decoded.length, 1, "no intermediate decode_model ran before the animation frame");
+  assert.equal(el('[data-brazier-on-click="0.0"]').textContent, "0");
+
+  flushRaf();
+  assert.equal(renders, 2, "all 10 patches rendered in a single pass");
+  assert.equal(decoded.length, 2, "decode_model ran once for the coalesced model");
+  assert.equal(el('[data-brazier-on-click="0.0"]').textContent, "10", "DOM reflects patch 10");
+  // Patch applied log is gated behind devMode.
+  assert.equal(logsMatching("log", "Patch applied").length, 0, "Patch applied log is quiet outside devMode");
+});
+
+scenario("multiple stream delta patches in one animation frame coalesce and skip overwritten updates", async () => {
+  await loadRuntime(streamsApp());
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { count: 0 }, 0, [entry({ inserts: [ins("k0", 0, item("0"))] })]);
+  const k0Node = streamNode("k0");
+  const rendersAfterSync = renders;
+
+  // Deliver 5 rapid stream-only updates to k0 plus 2 batched tail appends in one frame.
+  for (let i = 1; i <= 5; i++) {
+    s.deliver({
+      type: "patch",
+      ops: [],
+      version: 0,
+      ack_clock: 0,
+      streams: [entry({ inserts: [ins("k0", 0, item("v" + i))] })],
+    });
+  }
+  s.deliver({
+    type: "patch",
+    ops: [],
+    version: 0,
+    ack_clock: 0,
+    streams: [entry({ inserts: [ins("k1", 1, item("A")), ins("k2", 2, item("B"))] })],
+  });
+  assert.equal(rafQueue.length, 1, "one rAF scheduled for all stream deltas");
+  assert.deepEqual(streamTexts(), ["0"], "stream DOM waits for rAF");
+
+  flushRaf();
+  assert.equal(renders, rendersAfterSync, "stream-only patches do not re-render the page view");
+  assert.equal(streamNode("k0"), k0Node, "existing item node kept identity");
+  assert.deepEqual(streamTexts(), ["v5", "A", "B"], "all coalesced updates and appends applied in order");
+  // Click handler on newly appended item works.
+  fire(streamNode("k2").childNodes[0], "click");
+  assert.deepEqual(s.msgs(), [{ clicked: "k2" }]);
+});
+
+scenario("a local DOM event flushes a queued server patch first and local updates render synchronously without rAF", async () => {
+  const seenAtClick = [];
+  const view = (model, local) => ({
+    html: `<button data-brazier-on-click="0.0">${model.count}:${local}</button>`,
+    handlers: [
+      {
+        name: "click",
+        id: "0.0",
+        decode() {
+          seenAtClick.push(model.count);
+          return ok({ local: true, step: 1 });
+        },
+      },
+    ],
+  });
+  await loadRuntime({
+    view,
+    initLocal: () => 0,
+    updateLocal: (_m, local, msg) => [local + msg.step, false],
+  });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { count: 1 });
+
+  // Pure local event renders synchronously and schedules ZERO rAFs.
+  fire(el("button"), "click");
+  assert.equal(rafQueue.length, 0, "local event must not schedule requestAnimationFrame");
+  assert.equal(el("button").textContent, "1:1");
+  assert.deepEqual(seenAtClick, [1]);
+
+  // Queue a server patch in rAF, then click BEFORE the frame fires:
+  // onDomEvent must flush the server patch first so the click closure sees count=5.
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 5 }], version: 1, ack_clock: 0, streams: [] });
+  assert.equal(rafQueue.length, 1);
+  fire(el("button"), "click");
+  assert.equal(rafQueue.length, 0, "queued rAF was flushed and cleared before handling click");
+  assert.deepEqual(seenAtClick, [1, 5], "click handler saw the fresh server model, not a stale closure");
+  assert.equal(el("button").textContent, "5:2");
+});
+
+scenario("hidden tabs and visibilitychange transitions flush coalesced patches via timer without stalling", async () => {
+  await loadRuntime({ view: counterView, visibilityState: "hidden" });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { count: 0 });
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 4 }], version: 1, ack_clock: 0, streams: [] });
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 9 }], version: 2, ack_clock: 0, streams: [] });
+  assert.equal(rafQueue.length, 0, "hidden tab must not wait on paused requestAnimationFrame");
+  advance(16);
+  assert.equal(el('[data-brazier-on-click="0.0"]').textContent, "9", "hidden tab timer flushed both patches");
+
+  // Transition from visible -> hidden while a rAF is queued switches to timer.
+  document.visibilityState = "visible";
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 12 }], version: 3, ack_clock: 0, streams: [] });
+  assert.equal(rafQueue.length, 1);
+  document.visibilityState = "hidden";
+  for (const l of documentListeners.filter((l) => l.name === "visibilitychange")) l.fn({ type: "visibilitychange" });
+  assert.equal(rafQueue.length, 0, "visibilitychange cancelled the paused rAF");
+  advance(16);
+  assert.equal(el('[data-brazier-on-click="0.0"]').textContent, "12", "fallback timer flushed after hiding tab");
+});
+
+scenario("environments without requestAnimationFrame fall back to setTimeout(0) for patch coalescing", async () => {
+  await loadRuntime({ view: counterView });
+  globalThis.requestAnimationFrame = undefined;
+  globalThis.cancelAnimationFrame = undefined;
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { count: 0 });
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 3 }], version: 1, ack_clock: 0, streams: [] });
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 8 }], version: 2, ack_clock: 0, streams: [] });
+  assert.equal(renders, 1);
+  advance(0);
+  assert.equal(renders, 2, "setTimeout(0) fallback coalesced both patches into one render");
+  assert.equal(el('[data-brazier-on-click="0.0"]').textContent, "8");
+});
+
+scenario("a stream fault mid-burst closes the socket immediately and cancels the queued frame", async () => {
+  await loadRuntime(streamsApp());
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { count: 0 }, 0, [entry({ inserts: [ins("ka", 0, item("A"))] })]);
+  const rendersBefore = renders;
+
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 1 }], version: 1, ack_clock: 0, streams: [] });
+  assert.equal(rafQueue.length, 1);
+  // Second frame in the same burst has an unrenderable item AND a bad version:
+  // stream fault must fire synchronously BEFORE handlePatch sees the version gap.
+  s.deliver({
+    type: "patch",
+    ops: [],
+    version: 999,
+    ack_clock: 0,
+    streams: [entry({ inserts: [ins("kb", 1, { bad: true })] })],
+  });
+  assert.deepEqual(s.closed, { code: 4000, reason: "stream fault" });
+  assert.equal(rafQueue.length, 0, "stream fault cancelled the queued rAF");
+  assert.equal(s.types().filter((t) => t === "request_sync").length, 0, "model part did not run after stream fault");
+  assert.equal(renders, rendersBefore);
+});
+
+scenario("zero-clone renderedAttrs preserves details open, ignore_attributes, and textarea value in page and stream items", async () => {
+  const detailsItem = (key, it) => ({
+    html: `<li data-brazier-key="${key}"><details><summary>${it.text}</summary><span data-brazier-ignore-attributes="data-state" data-state="init">${it.text}</span><textarea value="${it.val}"></textarea></details></li>`,
+    handlers: [],
+  });
+  const view = (model) => ({
+    html: `<details id="page-det"><summary>${model.count}</summary></details><div id="ign" data-brazier-ignore-attributes="class" class="initial">${model.count}</div><ul data-brazier-stream="s"></ul>`,
+    handlers: [],
+    containers: [{ name: "s", keep: "last", limit: 10, item: detailsItem }],
+  });
+  await loadRuntime({ view, streams: ["s"] });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { count: 0 }, 0, [entry({ limit: 10, inserts: [ins("m1", 0, { text: "one", val: "hello" })] })]);
+
+  // Simulate user opening <details>, external script modifying ignored attrs,
+  // and verify <textarea value="..."> was populated on insert.
+  el("#page-det").setAttribute("open", "");
+  el("#ign").setAttribute("class", "script-owned");
+  const itemLi = el('[data-brazier-key="m1"]');
+  const itemDetails = itemLi.querySelector("details");
+  const itemSpan = itemLi.querySelector("span");
+  const itemTa = itemLi.querySelector("textarea");
+  assert.equal(itemTa.value, "hello", "textarea value attribute written on stream item insert");
+  itemDetails.setAttribute("open", "");
+  itemSpan.setAttribute("data-state", "expanded");
+
+  // Update both the page model and the stream item in place.
+  patch(
+    s,
+    1,
+    [{ op: "replace", path: "/count", value: 1 }],
+    0,
+    [entry({ limit: 10, inserts: [ins("m1", 0, { text: "two", val: "hello" })] })],
+  );
+  assert.equal(el("#page-det").hasAttribute("open"), true, "page <details open> preserved");
+  assert.equal(el("#ign").getAttribute("class"), "script-owned", "page ignore_attributes preserved");
+  assert.equal(itemDetails.hasAttribute("open"), true, "stream item <details open> preserved");
+  assert.equal(itemSpan.getAttribute("data-state"), "expanded", "stream item ignore_attributes preserved");
+  assert.equal(itemSpan.textContent, "two");
 });
 
 let failures = 0;

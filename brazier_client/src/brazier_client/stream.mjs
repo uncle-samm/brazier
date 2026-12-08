@@ -164,13 +164,14 @@ export function applyEntry(store, entry, knownNames) {
   }
   for (const key of entry.deletes) {
     if (!items.has(key)) return fault(entry.name, "delete_unknown_key", "delete of a key the store does not hold");
-    keys.splice(keys.indexOf(key), 1);
+    const index = keys[0] === key ? 0 : keys.indexOf(key);
+    keys.splice(index, 1);
     items.delete(key);
     steps.push({ op: "delete", key });
   }
   for (const { key, at, item } of entry.inserts) {
     if (items.has(key)) {
-      const index = keys.indexOf(key);
+      const index = at >= 0 && at < keys.length && keys[at] === key ? at : keys.indexOf(key);
       if (index !== at) {
         return fault(entry.name, "insert_wrong_index", `update of a held key at ${at}, the key is at ${index}`);
       }
@@ -181,7 +182,8 @@ export function applyEntry(store, entry, knownNames) {
         return fault(entry.name, "insert_past_end", `insert of a new key at ${at} into ${keys.length} items`);
       }
       const before = at < keys.length ? keys[at] : null;
-      keys.splice(at, 0, key);
+      if (at === keys.length) keys.push(key);
+      else keys.splice(at, 0, key);
       items.set(key, item);
       steps.push({ op: "insert", key, at, before });
     }
@@ -191,6 +193,101 @@ export function applyEntry(store, entry, knownNames) {
   }
   if (keys.length !== items.size) throw new Error("stream: store keys and items disagree");
   return { ok: true, store: { name: current.name, keep: current.keep, limit: current.limit, keys, items }, steps };
+}
+
+/**
+ * Like `applyEntry`, with O(1) zero-copy in-place fast paths for the common
+ * single-item streaming cases (in-place update, tail append, sliding-window
+ * trim+append). Validates completely before mutating `store`, so a fault
+ * ALWAYS leaves `store` untouched (identical fault semantics to `applyEntry`).
+ */
+export function applyEntryInPlace(store, entry, knownNames) {
+  if (!(knownNames instanceof Set)) throw new Error("stream: knownNames must be a Set");
+  if (store !== null && store.name !== entry.name) throw new Error("stream: applyEntry got the store of another stream");
+  if (!knownNames.has(entry.name)) return fault(entry.name, "unknown_stream", "the bundle declares no stream of this name");
+  const current = store === null ? emptyStore(entry.name, entry.keep, entry.limit) : store;
+  if (entry.keep !== current.keep) {
+    return fault(entry.name, "keep_mismatch", `entry keep ${entry.keep}, store keep ${current.keep}`);
+  }
+  if (entry.limit !== current.limit) {
+    return fault(entry.name, "limit_mismatch", `entry limit ${entry.limit}, store limit ${current.limit}`);
+  }
+  const keys = current.keys;
+  const items = current.items;
+  // Fast path 1: single insert/update, no reset, no deletes (99% of streaming frames).
+  if (!entry.reset && entry.deletes.length === 0 && entry.inserts.length === 1) {
+    const { key, at, item } = entry.inserts[0];
+    if (items.has(key)) {
+      const index = at >= 0 && at < keys.length && keys[at] === key ? at : keys.indexOf(key);
+      if (index !== at) {
+        return fault(entry.name, "insert_wrong_index", `update of a held key at ${at}, the key is at ${index}`);
+      }
+      if (keys.length > current.limit) {
+        return fault(entry.name, "over_limit", `${keys.length} items after the entry, limit ${current.limit}`);
+      }
+      items.set(key, item);
+      if (keys.length !== items.size) throw new Error("stream: store keys and items disagree");
+      return { ok: true, store: current, steps: [{ op: "update", key, at }] };
+    }
+    if (at < 0 || at > keys.length) {
+      return fault(entry.name, "insert_past_end", `insert of a new key at ${at} into ${keys.length} items`);
+    }
+    if (keys.length + 1 > current.limit) {
+      return fault(entry.name, "over_limit", `${keys.length + 1} items after the entry, limit ${current.limit}`);
+    }
+    const before = at < keys.length ? keys[at] : null;
+    if (at === keys.length) keys.push(key);
+    else keys.splice(at, 0, key);
+    items.set(key, item);
+    if (keys.length !== items.size) throw new Error("stream: store keys and items disagree");
+    return { ok: true, store: current, steps: [{ op: "insert", key, at, before }] };
+  }
+  // Fast path 2: single delete + single insert/update (full-window sliding trim + append).
+  if (!entry.reset && entry.deletes.length === 1 && entry.inserts.length === 1) {
+    const delKey = entry.deletes[0];
+    if (!items.has(delKey)) return fault(entry.name, "delete_unknown_key", "delete of a key the store does not hold");
+    const delIdx = keys[0] === delKey ? 0 : keys.indexOf(delKey);
+    const { key, at, item } = entry.inserts[0];
+    const lenAfterDel = keys.length - 1;
+    const heldAfterDel = key !== delKey && items.has(key);
+    if (heldAfterDel) {
+      const origIdx =
+        at >= 0 && at < keys.length && keys[at] === key
+          ? at
+          : at + 1 >= 0 && at + 1 < keys.length && keys[at + 1] === key
+            ? at + 1
+            : keys.indexOf(key);
+      const adjIdx = origIdx > delIdx ? origIdx - 1 : origIdx;
+      if (adjIdx !== at) {
+        return fault(entry.name, "insert_wrong_index", `update of a held key at ${at}, the key is at ${adjIdx}`);
+      }
+      if (lenAfterDel > current.limit) {
+        return fault(entry.name, "over_limit", `${lenAfterDel} items after the entry, limit ${current.limit}`);
+      }
+      if (delIdx === 0) keys.shift();
+      else keys.splice(delIdx, 1);
+      items.delete(delKey);
+      items.set(key, item);
+      if (keys.length !== items.size) throw new Error("stream: store keys and items disagree");
+      return { ok: true, store: current, steps: [{ op: "delete", key: delKey }, { op: "update", key, at }] };
+    }
+    if (at < 0 || at > lenAfterDel) {
+      return fault(entry.name, "insert_past_end", `insert of a new key at ${at} into ${lenAfterDel} items`);
+    }
+    if (lenAfterDel + 1 > current.limit) {
+      return fault(entry.name, "over_limit", `${lenAfterDel + 1} items after the entry, limit ${current.limit}`);
+    }
+    if (delIdx === 0) keys.shift();
+    else keys.splice(delIdx, 1);
+    items.delete(delKey);
+    const before = at < keys.length ? keys[at] : null;
+    if (at === keys.length) keys.push(key);
+    else keys.splice(at, 0, key);
+    items.set(key, item);
+    if (keys.length !== items.size) throw new Error("stream: store keys and items disagree");
+    return { ok: true, store: current, steps: [{ op: "delete", key: delKey }, { op: "insert", key, at, before }] };
+  }
+  return applyEntry(store, entry, knownNames);
 }
 
 /** Counts of an applied entry's steps, for the debug log (never keys). */

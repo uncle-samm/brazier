@@ -9,7 +9,13 @@
     run_guarded/1,
     guard_handler/2,
     describe_exit/1,
-    exit_like/1
+    exit_like/1,
+    terms_equal/2,
+    to_dynamic/1,
+    enable_sync_encoder_cache/0,
+    clear_sync_encoder_cache/0,
+    memoize_sync_encoder/2,
+    drain_queued_effects/2
 ]).
 
 %% The depth a crash or exit reason is printed to in telemetry metadata and
@@ -139,4 +145,86 @@ message_queue_len(Pid) ->
     case erlang:process_info(Pid, message_queue_len) of
         {message_queue_len, Len} -> {ok, Len};
         undefined -> {error, nil}
+    end.
+
+%% Exact Erlang term identity (=:=). Pointer-equal terms short-circuit in O(1).
+terms_equal(A, B) ->
+    A =:= B.
+
+%% Coerce any Gleam value to Dynamic for cached model identity tracking.
+to_dynamic(Value) ->
+    Value.
+
+%% Enable and clear the per-runtime sync encoder cache in the calling process's
+%% dictionary. Only runtime actors enable this so SSR HTTP handlers never retain
+%% synced models across requests.
+enable_sync_encoder_cache() ->
+    erlang:put(brazier_sync_encoder_enabled, true),
+    nil.
+
+clear_sync_encoder_cache() ->
+    erlang:erase(brazier_sync_encoder_cache),
+    nil.
+
+%% Wrap Sync and Encode so that inside a runtime actor, when Sync(State) is
+%% identical (=:=) to the previously encoded synced model, the exact same JSON
+%% binary is returned without running Encode.
+memoize_sync_encoder(Sync, Encode) ->
+    fun(State) ->
+        Synced = Sync(State),
+        case erlang:get(brazier_sync_encoder_enabled) of
+            true ->
+                case erlang:get(brazier_sync_encoder_cache) of
+                    {LastSynced, LastJson} when Synced =:= LastSynced ->
+                        LastJson;
+                    _ ->
+                        Json = Encode(Synced),
+                        erlang:put(brazier_sync_encoder_cache, {Synced, Json}),
+                        Json
+                end;
+            _ ->
+                Encode(Synced)
+        end
+    end.
+
+%% Drain up to Limit consecutive EffectDispatched / EffectDispatchedKeyed
+%% messages currently at the head of the runtime actor's mailbox, in FIFO order.
+%% Never skips or reorders past any other message (client events, joins,
+%% disconnects, shutdown, exits, monitors, timers).
+drain_queued_effects(Subject, Limit) when is_integer(Limit), Limit > 0 ->
+    case erlang:process_info(self(), message_queue_len) of
+        {message_queue_len, 0} ->
+            [];
+        {message_queue_len, _} ->
+            case Subject of
+                {subject, _Pid, Tag} ->
+                    {messages, Msgs} = erlang:process_info(self(), messages),
+                    Count = count_leading_effects(Msgs, Tag, 0, Limit),
+                    take_leading_effects(Count, Tag, []);
+                _ ->
+                    []
+            end
+    end;
+drain_queued_effects(_Subject, _Limit) ->
+    [].
+
+count_leading_effects(_Msgs, _Tag, Count, Limit) when Count >= Limit ->
+    Count;
+count_leading_effects([{Tag, {effect_dispatched, _}} | Rest], Tag, Count, Limit) ->
+    count_leading_effects(Rest, Tag, Count + 1, Limit);
+count_leading_effects([{Tag, {effect_dispatched_keyed, _, _, _}} | Rest], Tag, Count, Limit) ->
+    count_leading_effects(Rest, Tag, Count + 1, Limit);
+count_leading_effects(_Msgs, _Tag, Count, _Limit) ->
+    Count.
+
+take_leading_effects(0, _Tag, Acc) ->
+    lists:reverse(Acc);
+take_leading_effects(N, Tag, Acc) ->
+    receive
+        {Tag, {effect_dispatched, _} = Msg} ->
+            take_leading_effects(N - 1, Tag, [Msg | Acc]);
+        {Tag, {effect_dispatched_keyed, _, _, _} = Msg} ->
+            take_leading_effects(N - 1, Tag, [Msg | Acc])
+    after 0 ->
+        lists:reverse(Acc)
     end.

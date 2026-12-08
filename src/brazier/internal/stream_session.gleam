@@ -401,6 +401,11 @@ pub fn forget(streams: Streams, conn_id: String) -> Streams {
   Streams(..streams, connections: dict.delete(streams.connections, conn_id))
 }
 
+/// The per-update stream op limit configured for these streams.
+pub fn ops_max_per_update(streams: Streams) -> Int {
+  streams.limits.ops_max_per_update
+}
+
 /// The keys `conn_id`'s windows hold for stream `name`, in order.
 @internal
 pub fn connection_keys(

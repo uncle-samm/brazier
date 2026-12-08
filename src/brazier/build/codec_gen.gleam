@@ -723,7 +723,13 @@ fn decoder_helper(
                 gleam_code.Labelled(f.0, Var(field_var(f.0)))
               }),
             )
-          function(sequence(steps, ok(built)))
+          function(
+            wire_call("memo", [
+              Str(fn_name),
+              data,
+              FnExpr([], [ExprStmt(sequence(steps, ok(built)))]),
+            ]),
+          )
         }
         False, _ ->
           Ok(
@@ -766,15 +772,27 @@ fn decoder_helper(
       )
       let reject =
         Clause([PDiscard("")], wire_failure(expected(codecs, key), data))
-      function(sequence(
-        [
-          #(
-            tag_var,
-            wire_call("field", [data, Str("tag"), Ref(Some(wire), "string")]),
-          ),
-        ],
-        Case([Var(tag_var)], list.append(clauses, [reject])),
-      ))
+      function(
+        wire_call("memo", [
+          Str(fn_name),
+          data,
+          FnExpr([], [
+            ExprStmt(sequence(
+              [
+                #(
+                  tag_var,
+                  wire_call("field", [
+                    data,
+                    Str("tag"),
+                    Ref(Some(wire), "string"),
+                  ]),
+                ),
+              ],
+              Case([Var(tag_var)], list.append(clauses, [reject])),
+            )),
+          ]),
+        ]),
+      )
     }
     field_type.AliasDef(..) | field_type.UnsupportedDef(..) ->
       Error(not_generatable(module, name, def))
