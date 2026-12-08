@@ -29,6 +29,29 @@ import { classify } from "../gleam_stdlib/gleam/dynamic.mjs";
 
 const hasOwnProperty = Object.prototype.hasOwnProperty;
 
+// Per-decoder WeakMap caches for unchanged JSON objects and arrays.
+// patch.mjs applies RFC 6902 patches with copy-on-write, so unchanged subtrees
+// keep exact JS object/array reference identity across frames. Caching Ok
+// results in WeakMaps lets unchanged records, unions, lists and dicts return
+// their already-decoded Gleam values in O(1) and GC automatically when dropped.
+const memoCaches = new Map();
+const listCaches = new WeakMap();
+const dictCaches = new WeakMap();
+
+export function memo(tag, data, run) {
+  if (data === null || typeof data !== "object") return run();
+  let cache = memoCaches.get(tag);
+  if (cache === undefined) {
+    cache = new WeakMap();
+    memoCaches.set(tag, cache);
+  }
+  const cached = cache.get(data);
+  if (cached !== undefined) return cached;
+  const result = run();
+  if (Result$isOk(result)) cache.set(data, result);
+  return result;
+}
+
 function isObject(data) {
   if (data === null || typeof data !== "object" || Array.isArray(data)) {
     return false;
@@ -91,6 +114,14 @@ export function field(data, key, inner) {
 
 export function list(data, inner) {
   if (!Array.isArray(data)) return mismatch("List", data);
+  let cache = listCaches.get(inner);
+  if (cache === undefined) {
+    cache = new WeakMap();
+    listCaches.set(inner, cache);
+  } else {
+    const cached = cache.get(data);
+    if (cached !== undefined) return cached;
+  }
   const length = data.length;
   const values = new Array(length);
   for (let index = 0; index < length; index++) {
@@ -102,7 +133,9 @@ export function list(data, inner) {
   for (let index = length - 1; index >= 0; index--) {
     decoded = List$NonEmpty(values[index], decoded);
   }
-  return Result$Ok(decoded);
+  const ok = Result$Ok(decoded);
+  cache.set(data, ok);
+  return ok;
 }
 
 export function element(data, index, size, inner) {
@@ -121,6 +154,19 @@ export function element(data, index, size, inner) {
 // Object keys are strings already, so only the key decoder runs on them.
 export function entries(data, key, value, empty, insert) {
   if (!isObject(data)) return mismatch("Dict", data);
+  let byValue = dictCaches.get(key);
+  if (byValue === undefined) {
+    byValue = new WeakMap();
+    dictCaches.set(key, byValue);
+  }
+  let cache = byValue.get(value);
+  if (cache === undefined) {
+    cache = new WeakMap();
+    byValue.set(value, cache);
+  } else {
+    const cached = cache.get(data);
+    if (cached !== undefined) return cached;
+  }
   const keys = Object.keys(data);
   let decoded = empty;
   for (let index = 0; index < keys.length; index++) {
@@ -131,5 +177,7 @@ export function entries(data, key, value, empty, insert) {
     if (!Result$isOk(decodedValue)) return pushed(decodedValue, text);
     decoded = insert(decoded, Result$Ok$0(decodedKey), Result$Ok$0(decodedValue));
   }
-  return Result$Ok(decoded);
+  const ok = Result$Ok(decoded);
+  cache.set(data, ok);
+  return ok;
 }

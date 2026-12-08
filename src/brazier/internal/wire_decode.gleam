@@ -48,6 +48,21 @@ pub fn failure(expected: String, data: Dynamic) -> DecodeError {
   DecodeError(expected:, found: dynamic.classify(data), path: [])
 }
 
+/// Memoize decoding of a JSON object or array by its JavaScript reference
+/// under `tag` (the generated decoder's unique function name). Because
+/// `brazier_client/patch.mjs` preserves unchanged object/array references via
+/// copy-on-write, unchanged subtrees return their already-decoded Gleam value
+/// in O(1) on JavaScript and garbage-collect automatically via `WeakMap`.
+/// On Erlang this runs `run()` directly.
+@external(javascript, "../../brazier_wire_decode_ffi.mjs", "memo")
+pub fn memo(
+  _tag: String,
+  _data: Dynamic,
+  run: fn() -> Result(a, DecodeError),
+) -> Result(a, DecodeError) {
+  run()
+}
+
 /// A JSON integer.
 @external(javascript, "../../brazier_wire_decode_ffi.mjs", "int")
 pub fn int(data: Dynamic) -> Result(Int, DecodeError) {

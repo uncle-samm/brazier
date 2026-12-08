@@ -16,6 +16,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   applyEntry,
+  applyEntryInPlace,
   decodeStreams,
   emptyStore,
   MAX_STREAM_LIMIT,
@@ -209,6 +210,72 @@ for (const vector of vectors.deltas) {
 check("every delta with an entry was applied", () => {
   assert.equal(applied, vectors.deltas.filter((v) => v.entry !== null).length);
   assert.ok(applied >= 14, "too few delta vectors carry an entry");
+});
+
+// Verify applyEntryInPlace matches applyEntry on every delta and fault vector,
+// leaving the store untouched on every fault and mutating in place on fast paths.
+for (const vector of vectors.faults) {
+  check("in-place fault: " + vector.name, () => {
+    const store = storeOf(vector);
+    const snapshot = JSON.stringify(contents(store));
+    const decoded = decodeStreams([vector.entry]);
+    const result = decoded.ok
+      ? applyEntryInPlace(decoded.entries[0].name === store.name ? store : null, decoded.entries[0], new Set([vector.stream]))
+      : decoded;
+    assert.equal(result.ok, false);
+    assert.equal(result.fault.reason, vector.reason, result.fault.detail);
+    assert.equal(JSON.stringify(contents(store)), snapshot, "in-place fault must leave store untouched");
+  });
+}
+
+for (const vector of vectors.deltas) {
+  if (vector.entry === null) continue;
+  check("in-place delta: " + vector.name, () => {
+    const store = storeOf(vector);
+    const beforeKeys = [...store.keys];
+    const decoded = decodeStreams([vector.entry]);
+    assert.equal(decoded.ok, true);
+    const result = applyEntryInPlace(decoded.entries[0].name === store.name ? store : null, decoded.entries[0], new Set([vector.stream]));
+    assert.equal(result.ok, true, result.ok ? "" : `${result.fault.reason}: ${result.fault.detail}`);
+    assert.deepEqual(contents(result.store), vector.after);
+    assert.deepEqual(replaySteps(beforeKeys, result.steps), result.store.keys);
+  });
+}
+
+check("in-place update, tail append, and trim+append reuse store containers without cloning", () => {
+  const known = new Set(["s"]);
+  const store = emptyStore("s", "last", 3);
+  const origKeys = store.keys;
+  const origItems = store.items;
+  // Tail appends reuse the exact keys array and items Map.
+  for (let i = 0; i < 3; i++) {
+    const entry = { name: "s", keep: "last", limit: 3, reset: false, deletes: [], inserts: [{ key: "k" + i, at: i, item: i }] };
+    const r = applyEntryInPlace(store, entry, known);
+    assert.equal(r.ok, true);
+    assert.strictEqual(r.store, store);
+    assert.strictEqual(r.store.keys, origKeys);
+    assert.strictEqual(r.store.items, origItems);
+  }
+  // In-place update reuses store containers.
+  const upd = applyEntryInPlace(
+    store,
+    { name: "s", keep: "last", limit: 3, reset: false, deletes: [], inserts: [{ key: "k2", at: 2, item: 99 }] },
+    known,
+  );
+  assert.equal(upd.ok, true);
+  assert.strictEqual(upd.store.keys, origKeys);
+  assert.strictEqual(upd.store.items, origItems);
+  assert.equal(store.items.get("k2"), 99);
+  // Sliding-window trim + append reuses store containers.
+  const slide = applyEntryInPlace(
+    store,
+    { name: "s", keep: "last", limit: 3, reset: false, deletes: ["k0"], inserts: [{ key: "k3", at: 2, item: 3 }] },
+    known,
+  );
+  assert.equal(slide.ok, true);
+  assert.strictEqual(slide.store.keys, origKeys);
+  assert.strictEqual(slide.store.items, origItems);
+  assert.deepEqual(store.keys, ["k1", "k2", "k3"]);
 });
 
 console.log(`stream vectors ok: ${checks} checks, ${vectors.deltas.length} deltas, ${vectors.faults.length} faults`);

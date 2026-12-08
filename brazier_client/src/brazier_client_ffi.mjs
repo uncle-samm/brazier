@@ -59,7 +59,7 @@ import {
   RELOAD_HISTORY_KEY,
   RELOAD_WINDOW_MS,
 } from "./brazier_client/patch.mjs";
-import { applyEntry, decodeStreams, stepCounts } from "./brazier_client/stream.mjs";
+import { applyEntry, applyEntryInPlace, decodeStreams, stepCounts } from "./brazier_client/stream.mjs";
 
 // === Generated entry ===
 
@@ -171,6 +171,28 @@ let clientLocal = null;
 let clientInitialized = false;
 // Set when the app's client code crashed; events are then dropped loudly.
 let clientFailed = false;
+// Server-pushed patches and stream DOM mutations coalesced into one animation
+// frame (or a timer when the tab is hidden or requestAnimationFrame is absent).
+// Local DOM events flush any pending server render synchronously first so
+// handlers never see stale state or stale handler tables.
+let serverFlushRafId = null;
+let serverFlushTimerId = null;
+let pendingServerModelRender = false;
+let pendingStreamDom = [];
+let pendingPatchMeta = null;
+
+// Reusable <template> for parsing rendered stream item HTML without allocating
+// a fresh template element per item.
+let streamItemTemplate = null;
+
+// True when the set of [data-brazier-stream] containers under appRoot may have
+// changed and needs a scan; false on steady-state renders where cached
+// streamViews elements are verified in O(containers * depth).
+let streamContainersDirty = true;
+
+// Whether the visibilitychange listener has been bound for this document.
+let visibilityListenerBound = false;
+
 // Set when a dispatched message changed the client state since the last
 // render; see renderIfDispatched.
 let renderPending = false;
@@ -230,6 +252,12 @@ function mark(name) {
 // bound. A PerformanceObserver is handed each measure as it is made, and
 // DevTools records it, so clearing the buffer hides it from neither (the
 // browser bench observes brazier:morph and brazier:patch this way).
+function clearMark(name) {
+  if (typeof performance !== "undefined" && performance.clearMarks) {
+    performance.clearMarks("brazier:" + name);
+  }
+}
+
 function measure(name, start, end) {
   if (typeof performance === "undefined" || !performance.measure) return;
   try {
@@ -347,6 +375,16 @@ function boot() {
   ensureHookRegistry();
   setAppRoot(root);
   pageDevBuild = root.getAttribute("data-brazier-dev-build");
+  if (!visibilityListenerBound) {
+    visibilityListenerBound = true;
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden" && serverFlushRafId !== null) {
+        if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(serverFlushRafId);
+        serverFlushRafId = null;
+        scheduleServerFlush();
+      }
+    });
+  }
   // Until the first render there is no handler table: listen for the events
   // the server-rendered markup names, so they can be queued and replayed.
   listenFor(markupEventNames(root));
@@ -373,6 +411,7 @@ function setAppRoot(root) {
   appRoot = root;
   devMode = root.getAttribute("data-brazier-dev") === "true";
   if (previousRoot === root) return;
+  streamContainersDirty = true;
   // What the server rendered is what the view rendered, before anyone
   // could change it: the first morph then leaves alone what the browser or
   // a script changed since (a <details> opened before the client booted).
@@ -569,6 +608,9 @@ function onDomEvent(event) {
     enqueueEarlyEvent(name, event, found);
     return;
   }
+  // Ensure any coalesced server patch or stream update renders before handling
+  // a user interaction so handlers never run against stale closures or DOM.
+  flushServerRender();
   assertRendered("a " + name + " event");
   runHandlers(name, event, found, event, false);
   renderIfDispatched();
@@ -652,6 +694,7 @@ function scheduleDebounced(name, id, key, msg, ms) {
   const entry = { name, id, msg, seq: ++debounceSeq, timer: null };
   entry.timer = setTimeout(() => {
     debounced.delete(key);
+    flushServerRender();
     assertRendered("a debounced " + name + " message");
     dispatchMsg(name, id, msg);
     renderIfDispatched();
@@ -927,11 +970,31 @@ function streamFault(socket, fault, where) {
   trace("stream.fault", { stream: fault.stream, reason: fault.reason, where });
   if (socket === faultedSocket) return;
   faultedSocket = socket;
+  clearPendingServerRender();
   if (socket.readyState === WebSocket.CLOSING || socket.readyState === WebSocket.CLOSED) {
     console.warn("[brazier] The socket of the stream fault is already closing; its close reconnects");
     return;
   }
   socket.close(4000, "stream fault");
+}
+
+// Pre-render the item HTML and handler tables for each insert/update step of a
+// stream delta so item_render_failed faults fire synchronously in ws.onmessage
+// before the frame's model part runs (STREAMS.md 6.2), while deferring DOM
+// parsing and morphing to the coalesced animation frame.
+function preRenderSteps(socket, view, store, steps) {
+  const rendered = new Array(steps.length);
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    if (step.op !== "insert" && step.op !== "update") continue;
+    const result = app.render_item(view.container, step.key, store.items.get(step.key));
+    if (!result.isOk()) {
+      streamFault(socket, { stream: view.name, reason: "item_render_failed", detail: String(result[0]) }, "item render");
+      return null;
+    }
+    rendered[i] = { html: result[0][0], table: result[0][1] };
+  }
+  return rendered;
 }
 
 // Apply a frame's `streams` field. Returns false after a stream fault (the
@@ -944,11 +1007,11 @@ function applyFrameStreams(socket, value, kind) {
     streamFault(socket, decoded.fault, kind);
     return false;
   }
-  const working = new Map();
   const applied = [];
-  for (const entry of decoded.entries) {
-    const current = working.has(entry.name) ? working.get(entry.name) : streamStores.get(entry.name);
-    const result = applyEntry(current === undefined ? null : current, entry, declaredStreams);
+  if (decoded.entries.length === 1 && streamStores.has(decoded.entries[0].name)) {
+    const entry = decoded.entries[0];
+    const current = streamStores.get(entry.name);
+    const result = applyEntryInPlace(current, entry, declaredStreams);
     if (!result.ok) {
       streamFault(socket, result.fault, kind);
       return false;
@@ -961,8 +1024,27 @@ function applyFrameStreams(socket, value, kind) {
         return false;
       }
     }
-    working.set(entry.name, result.store);
     applied.push({ name: entry.name, store: result.store, steps: result.steps });
+  } else {
+    const working = new Map();
+    for (const entry of decoded.entries) {
+      const current = working.has(entry.name) ? working.get(entry.name) : streamStores.get(entry.name);
+      const result = applyEntry(current === undefined ? null : current, entry, declaredStreams);
+      if (!result.ok) {
+        streamFault(socket, result.fault, kind);
+        return false;
+      }
+      const view = streamViews.get(entry.name);
+      if (view !== undefined) {
+        const mismatch = containerMismatch(entry.name, view.container, entry.keep, entry.limit, "entry");
+        if (mismatch !== null) {
+          streamFault(socket, mismatch, kind);
+          return false;
+        }
+      }
+      working.set(entry.name, result.store);
+      applied.push({ name: entry.name, store: result.store, steps: result.steps });
+    }
   }
   for (const { name, store, steps } of applied) {
     if (!streamStores.has(name)) {
@@ -985,9 +1067,29 @@ function applyFrameStreams(socket, value, kind) {
   }
   const shown = applied.filter(({ name }) => streamViews.has(name));
   if (shown.length === 0) return true;
+  const prepared = [];
+  for (const { name, store, steps } of shown) {
+    const view = streamViews.get(name);
+    const rendered = preRenderSteps(socket, view, store, steps);
+    if (rendered === null) return false;
+    prepared.push({ socket, name, steps, rendered });
+  }
+  if (kind === "patch") {
+    for (const item of prepared) pendingStreamDom.push(item);
+    scheduleServerFlush();
+    return true;
+  }
   return withStreamMorph(() => {
-    for (const { name, store, steps } of shown) {
-      if (!patchView(socket, streamViews.get(name), store, steps)) return false;
+    const touched = new Set();
+    for (const { name, steps, rendered } of prepared) {
+      const view = streamViews.get(name);
+      if (view === undefined) continue;
+      patchViewSteps(view, steps, rendered);
+      touched.add(view);
+    }
+    for (const view of touched) {
+      const latestStore = streamStores.get(view.name);
+      if (latestStore !== undefined) verifyStreamView(view, latestStore.keys);
     }
     return true;
   });
@@ -1033,6 +1135,20 @@ function withStreamMorph(fn) {
   return result;
 }
 
+// Parse one rendered stream item's HTML into its root element, reusing a
+// single <template> element across items.
+function parseStreamItemRoot(viewName, key, html) {
+  if (streamItemTemplate === null) streamItemTemplate = document.createElement("template");
+  streamItemTemplate.innerHTML = html;
+  const root = streamItemTemplate.content.firstChild;
+  // render_item refuses an item whose root is not one element (an Error
+  // above), and sets the root's data-brazier-key to the key.
+  if (!root || root.nodeType !== 1 || root.nextSibling !== null || root.getAttribute("data-brazier-key") !== key) {
+    throw new Error("[brazier] invariant violated: render_item for stream " + viewName + " did not give one element keyed by the item's key");
+  }
+  return root;
+}
+
 // Render one item of `view`'s stream: { root, table }, or null after a
 // stream fault (the item's decoder or item function refused it). The root
 // is a new element, keyed by `key`.
@@ -1044,14 +1160,7 @@ function renderStreamItem(socket, view, key, item) {
   }
   const html = result[0][0];
   const table = result[0][1];
-  const template = document.createElement("template");
-  template.innerHTML = html;
-  const root = template.content.firstChild;
-  // render_item refuses an item whose root is not one element (an Error
-  // above), and sets the root's data-brazier-key to the key.
-  if (!root || root.nodeType !== 1 || root.nextSibling !== null || root.getAttribute("data-brazier-key") !== key) {
-    throw new Error("[brazier] invariant violated: render_item for stream " + view.name + " did not give one element keyed by the item's key");
-  }
+  const root = parseStreamItemRoot(view.name, key, html);
   listenFor(app.event_names(table).toArray());
   return { root, table };
 }
@@ -1123,15 +1232,39 @@ function reconcileView(socket, view) {
   const nodes = new Map();
   const tables = new Map();
   let cursor = el.firstChild;
+  const canFragment = typeof document.createDocumentFragment === "function";
+  let pendingFrag = null;
+  let pendingNodes = null;
+  const flushNew = () => {
+    if (pendingNodes === null) return;
+    if (pendingFrag !== null) el.insertBefore(pendingFrag, cursor);
+    for (let i = 0; i < pendingNodes.length; i++) inserted(pendingNodes[i]);
+    pendingFrag = null;
+    pendingNodes = null;
+  };
   for (const key of keys) {
     const rendered = renderStreamItem(socket, view, key, store.items.get(key));
-    if (rendered === null) return false;
+    if (rendered === null) {
+      flushNew();
+      return false;
+    }
     const old = kept.get(key);
     let node;
     if (old === undefined) {
-      node = el.insertBefore(rendered.root, cursor);
-      inserted(node);
+      node = rendered.root;
+      if (canFragment) {
+        if (pendingFrag === null) {
+          pendingFrag = document.createDocumentFragment();
+          pendingNodes = [];
+        }
+        pendingFrag.appendChild(node);
+        pendingNodes.push(node);
+      } else {
+        el.insertBefore(node, cursor);
+        inserted(node);
+      }
     } else {
+      flushNew();
       if (old === cursor) cursor = cursor.nextSibling;
       else placeStreamChild(el, old, cursor);
       node = morphStreamChild(el, old, rendered.root);
@@ -1139,6 +1272,7 @@ function reconcileView(socket, view) {
     nodes.set(key, node);
     tables.set(key, rendered.table);
   }
+  flushNew();
   view.nodes = nodes;
   view.handlers = tables;
   verifyStreamView(view, keys);
@@ -1146,15 +1280,29 @@ function reconcileView(socket, view) {
   return true;
 }
 
-// Apply one entry's steps (stream.mjs applyEntry) to a container that
-// already follows the store before the entry. A deleted or reset child is
-// stashed, and an insert of its key in the same entry restores it (a move);
-// what is still stashed at the end is removed and its hooks unmounted.
-// `store` is the store after the entry. Returns false after a stream fault.
-function patchView(socket, view, store, steps) {
+// Apply one entry's pre-rendered steps (stream.mjs applyEntry + preRenderSteps)
+// to a container that already follows the store before the entry. A deleted or
+// reset child is stashed, and an insert of its key in the same entry restores
+// it (a move); what is still stashed at the end is removed and its hooks
+// unmounted. Contiguous brand-new inserts sharing the same reference node are
+// batched into a DocumentFragment.
+function patchViewSteps(view, steps, renderedList) {
   const el = view.el;
   const leaving = new Map();
+  const canFragment = typeof document.createDocumentFragment === "function";
+  let pendingFrag = null;
+  let pendingRef = undefined;
+  let pendingNodes = null;
+  const flushNew = () => {
+    if (pendingNodes === null) return;
+    if (pendingFrag !== null) el.insertBefore(pendingFrag, pendingRef);
+    for (let i = 0; i < pendingNodes.length; i++) inserted(pendingNodes[i]);
+    pendingFrag = null;
+    pendingRef = undefined;
+    pendingNodes = null;
+  };
   const stash = (key) => {
+    flushNew();
     const node = view.nodes.get(key);
     if (node === undefined) {
       throw new Error("[brazier] invariant violated: the view of stream " + view.name + " has no element for a key its store held");
@@ -1163,14 +1311,16 @@ function patchView(socket, view, store, steps) {
     view.handlers.delete(key);
     leaving.set(key, node);
   };
-  for (const step of steps) {
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
     if (step.op === "reset") {
       for (const key of [...view.nodes.keys()]) stash(key);
     } else if (step.op === "delete") {
       stash(step.key);
     } else if (step.op === "insert") {
-      const rendered = renderStreamItem(socket, view, step.key, store.items.get(step.key));
-      if (rendered === null) return false;
+      const rendered = renderedList[i];
+      const root = parseStreamItemRoot(view.name, step.key, rendered.html);
+      listenFor(app.event_names(rendered.table).toArray());
       const ref = step.before === null ? null : view.nodes.get(step.before);
       if (ref === undefined) {
         throw new Error("[brazier] invariant violated: an insert into stream " + view.name + " goes before a key its view does not hold");
@@ -1178,35 +1328,50 @@ function patchView(socket, view, store, steps) {
       const back = leaving.get(step.key);
       let node;
       if (back === undefined) {
-        node = el.insertBefore(rendered.root, ref);
-        inserted(node);
+        if (canFragment) {
+          if (pendingNodes !== null && pendingRef !== ref) flushNew();
+          if (pendingFrag === null) {
+            pendingFrag = document.createDocumentFragment();
+            pendingRef = ref;
+            pendingNodes = [];
+          }
+          pendingFrag.appendChild(root);
+          pendingNodes.push(root);
+          node = root;
+        } else {
+          node = el.insertBefore(root, ref);
+          inserted(node);
+        }
       } else {
+        flushNew();
         leaving.delete(step.key);
         placeStreamChild(el, back, ref);
-        node = morphStreamChild(el, back, rendered.root);
+        node = morphStreamChild(el, back, root);
       }
       view.nodes.set(step.key, node);
       view.handlers.set(step.key, rendered.table);
     } else if (step.op === "update") {
+      flushNew();
       const node = view.nodes.get(step.key);
       if (node === undefined) {
         throw new Error("[brazier] invariant violated: an update in stream " + view.name + " of a key its view does not hold");
       }
-      const rendered = renderStreamItem(socket, view, step.key, store.items.get(step.key));
-      if (rendered === null) return false;
-      view.nodes.set(step.key, morphStreamChild(el, node, rendered.root));
+      const rendered = renderedList[i];
+      const root = parseStreamItemRoot(view.name, step.key, rendered.html);
+      listenFor(app.event_names(rendered.table).toArray());
+      view.nodes.set(step.key, morphStreamChild(el, node, root));
       view.handlers.set(step.key, rendered.table);
     } else {
       throw new Error("[brazier] invariant violated: unknown stream step " + step.op);
     }
   }
+  flushNew();
   for (const node of leaving.values()) removeStreamChild(el, node);
-  verifyStreamView(view, store.keys);
-  return true;
 }
 
 // Invariant: a container's children are exactly the elements of its view,
 // one per key, in the store's order, and every key has a handler table.
+// The O(1) count check always runs; the O(N) sibling walk runs in devMode.
 function verifyStreamView(view, keys) {
   const el = view.el;
   if (view.nodes.size !== keys.length || view.handlers.size !== keys.length || el.childNodes.length !== keys.length) {
@@ -1215,6 +1380,7 @@ function verifyStreamView(view, keys) {
         " elements and " + view.handlers.size + " handler tables, its container " + el.childNodes.length + " children",
     );
   }
+  if (!devMode) return;
   let child = el.firstChild;
   for (const key of keys) {
     if (child !== view.nodes.get(key)) {
@@ -1242,22 +1408,59 @@ function streamContainerTable(list) {
   return table;
 }
 
+// Walk `parent` for [data-brazier-stream] containers without descending into
+// stream item subtrees (nested streams are forbidden by brazier/internal/render).
+function collectStreamContainers(parent, elements, table) {
+  for (let c = firstChildOf(parent); c; c = nextSiblingOf(c)) {
+    if (nodeTypeOf(c) !== 1) continue;
+    if (hasAttr(c, "data-brazier-stream")) {
+      const name = getAttr(c, "data-brazier-stream");
+      if (!table.has(name) || elements.has(name)) {
+        throw new Error("[brazier] invariant violated: the page holds a container of stream " + JSON.stringify(name) + " that the render did not list once");
+      }
+      elements.set(name, c);
+      continue;
+    }
+    collectStreamContainers(c, elements, table);
+  }
+}
+
+// True when `node` contains any currently tracked stream container element.
+function containsAnyStreamView(node) {
+  for (const view of streamViews.values()) {
+    if (node === view.el || node.contains(view.el)) return true;
+  }
+  return false;
+}
+
 // After the page morph: match the listed containers to the elements on the
 // page, check each store against its container, and fill every container
 // that is new in the DOM (or whose item function changed) with a full
 // reconcile. A container the render no longer lists loses its view; the
 // store stays, and fills the container when it appears again.
 function renderStreamContainers(table) {
-  const elements = new Map();
-  for (const el of appRoot.querySelectorAll("[data-brazier-stream]")) {
-    const name = el.getAttribute("data-brazier-stream");
-    if (!table.has(name) || elements.has(name)) {
-      throw new Error("[brazier] invariant violated: the page holds a container of stream " + JSON.stringify(name) + " that the render did not list once");
+  if (!streamContainersDirty && table.size === 0 && streamViews.size === 0) return;
+  let elements = null;
+  if (!streamContainersDirty && table.size === streamViews.size) {
+    let allCached = true;
+    elements = new Map();
+    for (const name of table.keys()) {
+      const view = streamViews.get(name);
+      if (view === undefined || !appRoot.contains(view.el) || getAttr(view.el, "data-brazier-stream") !== name) {
+        allCached = false;
+        break;
+      }
+      elements.set(name, view.el);
     }
-    elements.set(name, el);
+    if (!allCached) elements = null;
   }
-  if (elements.size !== table.size) {
-    throw new Error("[brazier] invariant violated: the render lists " + table.size + " stream container(s), the page holds " + elements.size);
+  if (elements === null) {
+    elements = new Map();
+    collectStreamContainers(appRoot, elements, table);
+    if (elements.size !== table.size) {
+      throw new Error("[brazier] invariant violated: the render lists " + table.size + " stream container(s), the page holds " + elements.size);
+    }
+    streamContainersDirty = false;
   }
   for (const name of [...streamViews.keys()]) {
     if (table.has(name)) continue;
@@ -1348,6 +1551,7 @@ function connect() {
   outbound.setBudget(new SendBudget(CLIENT_SEND_BUDGET, CLIENT_SEND_WINDOW_MS));
   const purged = outbound.removeWhere((msg) => msg.type === "request_sync");
   if (purged > 0) trace("send_queue.purge_request_sync", { purged });
+  clearPendingServerRender();
   resetStreamStores();
   const socket = new WebSocket(socketUrl());
   ws = socket;
@@ -1388,6 +1592,7 @@ function handleClose(socket, e) {
     console.warn("[brazier] Close event for a replaced socket ignored (code " + e.code + ")");
     return;
   }
+  clearPendingServerRender();
   stopHeartbeat();
   socketJoined = false;
   readyForServerEvents = false;
@@ -1695,11 +1900,178 @@ function handleServerError(reason) {
 function invalidateModelCache() {
   clientModelJson = null;
   modelSynced = false;
+  pendingServerModelRender = false;
+  pendingPatchMeta = null;
+}
+
+function cancelServerFlush() {
+  if (serverFlushRafId !== null) {
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(serverFlushRafId);
+    serverFlushRafId = null;
+  }
+  if (serverFlushTimerId !== null) {
+    clearTimeout(serverFlushTimerId);
+    serverFlushTimerId = null;
+  }
+}
+
+function clearPendingServerRender() {
+  cancelServerFlush();
+  pendingServerModelRender = false;
+  pendingStreamDom = [];
+  pendingPatchMeta = null;
+}
+
+function scheduleServerFlush() {
+  if (serverFlushRafId !== null || serverFlushTimerId !== null) return;
+  const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+  if (!hidden && typeof requestAnimationFrame === "function") {
+    serverFlushRafId = requestAnimationFrame(() => {
+      serverFlushRafId = null;
+      flushServerRender();
+    });
+  } else {
+    serverFlushTimerId = setTimeout(() => {
+      serverFlushTimerId = null;
+      flushServerRender();
+    }, hidden ? 16 : 0);
+  }
+}
+
+// Flush any buffered stream DOM patches and coalesced server model render in
+// one pass. Called by requestAnimationFrame (or hidden-tab/Node timer) and
+// synchronously before any local DOM event or route transition so handlers
+// never run against stale closures or DOM.
+function flushServerRender() {
+  cancelServerFlush();
+  if (pendingStreamDom.length === 0 && !pendingServerModelRender) return;
+  const streamBatch = pendingStreamDom;
+  pendingStreamDom = [];
+  const doModel = pendingServerModelRender;
+  pendingServerModelRender = false;
+  const patchMeta = pendingPatchMeta;
+  pendingPatchMeta = null;
+
+  if (streamBatch.length > 0) {
+    flushStreamDomBatch(streamBatch);
+  }
+
+  if (doModel && modelSynced && clientModelJson !== null) {
+    try {
+      const failure = adoptAuthoritativeModel(clientModelJson);
+      if (failure !== null) {
+        if (patchMeta !== null) {
+          console.error("[brazier] Patch v" + patchMeta.version + " produced a model the client cannot decode (" + failure + "); requesting full sync");
+          invalidateModelCache();
+          requestFullSync("patch_decode_failed");
+        } else {
+          console.error("[brazier] Cached model v" + currentModelVersion + " cannot be decoded after ack (" + failure + "); requesting full sync");
+          invalidateModelCache();
+          requestFullSync("ack_decode_failed");
+        }
+        return;
+      }
+    } catch (e) {
+      if (patchMeta !== null) {
+        console.error("[brazier] Rendering patch v" + patchMeta.version + " failed:", e);
+        invalidateModelCache();
+        requestFullSync("patch_render_failed");
+      } else {
+        console.error("[brazier] Re-render after ack failed:", e);
+        invalidateModelCache();
+        requestFullSync("ack_render_failed");
+      }
+      return;
+    }
+    if (patchMeta !== null) {
+      if (devMode) {
+        console.log("[brazier] Patch applied v" + patchMeta.version + " (" + patchMeta.opsCount + " ops)");
+      }
+      trace("patch", { version: patchMeta.version, ackClock: patchMeta.ackClock, ops: patchMeta.opsCount });
+    }
+    resolveNavigations();
+    if (patchMeta !== null) {
+      mark("patch-end");
+      measure("patch", "patch-start", "patch-end");
+    }
+  }
+}
+
+// Apply a coalesced batch of stream DOM step lists in one withStreamMorph pass.
+// Consecutive in-place updates for the same key within the batch skip
+// intermediate DOM morphs and morph directly to the latest rendered HTML.
+function flushStreamDomBatch(streamBatch) {
+  // Identify overwritten pure updates so N token updates to the same item in
+  // one animation frame perform only 1 DOM parse + morph.
+  const skipStep = new Array(streamBatch.length);
+  const latestUpdateByStream = new Map();
+  for (let b = streamBatch.length - 1; b >= 0; b--) {
+    const item = streamBatch[b];
+    if (item.socket === faultedSocket || item.socket !== ws) continue;
+    let seen = latestUpdateByStream.get(item.name);
+    if (seen === undefined) {
+      seen = new Set();
+      latestUpdateByStream.set(item.name, seen);
+    }
+    const steps = item.steps;
+    for (let s = steps.length - 1; s >= 0; s--) {
+      const step = steps[s];
+      if (step.op === "update") {
+        if (seen.has(step.key)) {
+          if (skipStep[b] === undefined) skipStep[b] = new Set();
+          skipStep[b].add(s);
+        } else {
+          seen.add(step.key);
+        }
+      } else if (step.op === "reset") {
+        seen.clear();
+      } else if (step.op === "delete" || step.op === "insert") {
+        seen.delete(step.key);
+      }
+    }
+  }
+  withStreamMorph(() => {
+    const touched = new Set();
+    for (let b = 0; b < streamBatch.length; b++) {
+      const item = streamBatch[b];
+      if (item.socket === faultedSocket || item.socket !== ws) continue;
+      const view = streamViews.get(item.name);
+      if (view === undefined) continue;
+      const skipped = skipStep[b];
+      if (skipped === undefined) {
+        patchViewSteps(view, item.steps, item.rendered);
+      } else {
+        const filteredSteps = [];
+        const filteredRendered = [];
+        for (let s = 0; s < item.steps.length; s++) {
+          if (skipped.has(s)) continue;
+          filteredSteps.push(item.steps[s]);
+          filteredRendered.push(item.rendered[s]);
+        }
+        if (filteredSteps.length > 0) patchViewSteps(view, filteredSteps, filteredRendered);
+      }
+      touched.add(view);
+    }
+    for (const view of touched) {
+      const latestStore = streamStores.get(view.name);
+      if (latestStore !== undefined) verifyStreamView(view, latestStore.keys);
+    }
+  });
 }
 
 // `model` is the frame's `model` value, parsed with the frame: the server
 // embeds the model JSON raw, so it is never parsed a second time.
 function handleModelSync(model, version, ackClock) {
+  // Flush any buffered stream DOM patches from earlier frames, and drop any
+  // superseded pending patch render since model_sync replaces the model.
+  if (pendingStreamDom.length > 0) {
+    const batch = pendingStreamDom;
+    pendingStreamDom = [];
+    flushStreamDomBatch(batch);
+  }
+  cancelServerFlush();
+  pendingServerModelRender = false;
+  pendingPatchMeta = null;
   // Any model_sync answers an outstanding request_sync, applied or not.
   syncRequestInFlight = false;
   mark("model-sync-start");
@@ -1775,7 +2147,6 @@ function modelSyncFailed(version, reason) {
 // `ops` is the frame's `ops` value, parsed with the frame: the server embeds
 // the RFC 6902 array raw, so it is never parsed a second time.
 function handlePatch(ops, version, ackClock) {
-  mark("patch-start");
   if (!isWireClock(ackClock)) {
     console.error("[brazier] Patch v" + JSON.stringify(version) + " has invalid ack_clock " + JSON.stringify(ackClock) + "; requesting full sync");
     invalidateModelCache();
@@ -1813,12 +2184,14 @@ function handlePatch(ops, version, ackClock) {
       throw new Error("[brazier] invariant violated: unknown patch verdict " + verdict);
   }
 
+  if (pendingPatchMeta === null) mark("patch-start");
   let newModelJson;
   try {
     // applyOps never mutates its input, so a failure leaves the cache intact
     // until it is invalidated below.
     newModelJson = applyOps(clientModelJson, ops);
   } catch (e) {
+    if (pendingPatchMeta === null) clearMark("patch-start");
     console.error("[brazier] Patch apply failed:", e);
     invalidateModelCache();
     requestFullSync("patch_apply_failed");
@@ -1827,32 +2200,23 @@ function handlePatch(ops, version, ackClock) {
   // A held patch still advances the cached authoritative model, so the
   // next patch builds on it; only adopting and rendering it waits.
   if (shouldHoldServerState(ackClock, "patch", version)) {
+    if (pendingPatchMeta === null) clearMark("patch-start");
     clientModelJson = newModelJson;
     currentModelVersion = version;
     return;
   }
-  try {
-    markServerAckApplied(ackClock);
-    const failure = adoptAuthoritativeModel(newModelJson);
-    if (failure !== null) {
-      console.error("[brazier] Patch v" + version + " produced a model the client cannot decode (" + failure + "); requesting full sync");
-      invalidateModelCache();
-      requestFullSync("patch_decode_failed");
-      return;
-    }
-  } catch (e) {
-    console.error("[brazier] Rendering patch v" + version + " failed:", e);
-    invalidateModelCache();
-    requestFullSync("patch_render_failed");
-    return;
-  }
+  markServerAckApplied(ackClock);
   clientModelJson = newModelJson;
   currentModelVersion = version;
-  console.log("[brazier] Patch applied v" + version + " (" + ops.length + " ops)");
-  trace("patch", { version, ackClock, ops: ops.length });
-  resolveNavigations();
-  mark("patch-end");
-  measure("patch", "patch-start", "patch-end");
+  pendingServerModelRender = true;
+  if (pendingPatchMeta === null) {
+    pendingPatchMeta = { version, ackClock, opsCount: ops.length };
+  } else {
+    pendingPatchMeta.version = version;
+    pendingPatchMeta.ackClock = ackClock;
+    pendingPatchMeta.opsCount += ops.length;
+  }
+  scheduleServerFlush();
 }
 
 // An empty patch at the cached revision: the server processed events up to
@@ -1869,24 +2233,11 @@ function handleAckPatch(version, ackClock) {
   // The page shows the cached model unless a prediction or a locked input
   // needs the re-render below.
   if (!wasPending && !(wasLocked && !inputLocked())) {
-    resolveNavigations();
+    if (!pendingServerModelRender) resolveNavigations();
     return;
   }
-  try {
-    const failure = adoptAuthoritativeModel(clientModelJson);
-    if (failure !== null) {
-      console.error("[brazier] Cached model v" + version + " cannot be decoded after ack (" + failure + "); requesting full sync");
-      invalidateModelCache();
-      requestFullSync("ack_decode_failed");
-      return;
-    }
-  } catch (e) {
-    console.error("[brazier] Re-render after ack failed:", e);
-    invalidateModelCache();
-    requestFullSync("ack_render_failed");
-    return;
-  }
-  resolveNavigations();
+  pendingServerModelRender = true;
+  scheduleServerFlush();
 }
 
 function requestFullSync(reason) {
@@ -2101,6 +2452,7 @@ function navigationRefusal(path) {
 // A route change sends what the old page still owes the server (debounced
 // messages) before the navigate message, and resets throttling.
 function leaveRoute(path) {
+  flushServerRender();
   flushDebounced();
   renderIfDispatched();
   throttled.clear();
@@ -2341,6 +2693,7 @@ function morphInnerHTML(container, html) {
 // containers are new elements, which renderStreamContainers fills from
 // their stores.
 function replaceRootChildren(container, html) {
+  streamContainersDirty = true;
   const fragment = parseFragment(html);
   autofocusQueue = [];
   hookTouched = [];
@@ -2386,12 +2739,6 @@ function parseFragment(html) {
 // order. Browsers honour the attribute only while the page loads, so the
 // client focuses the element itself, as Lustre's reconciler does.
 let autofocusQueue = [];
-
-function queueAutofocus(node) {
-  if (nodeTypeOf(node) !== 1) return;
-  if (hasAttr(node, "autofocus")) autofocusQueue.push(node);
-  for (const el of queryAll(node, "[autofocus]")) autofocusQueue.push(el);
-}
 
 // The last element to gain `autofocus` wins, as when several are focused in
 // turn.
@@ -2463,6 +2810,9 @@ function morphChildren(op, np) {
     return key !== null && reserved.get(key) === node;
   };
   const remove = (node) => {
+    if (streamViews.size > 0 && nodeTypeOf(node) === 1 && (hasAttr(node, "data-brazier-stream") || containsAnyStreamView(node))) {
+      streamContainersDirty = true;
+    }
     unmountSubtree(node);
     removeChildNode(op, node);
     if (devMode) trace("morph.remove", { key: nodeKey(node) });
@@ -2565,12 +2915,21 @@ function reservedOldChildren(op, newKeys) {
 }
 
 // A subtree the morph inserted: its autofocus and hook elements are new,
-// and every element in it is as the view rendered it.
+// and every element in it is as the view rendered it. Walks the subtree once
+// without CSS selector queries or cloneNode(false) allocations.
 function inserted(node) {
-  queueAutofocus(node);
   if (nodeTypeOf(node) !== 1) return;
-  hookTouched.push({ node, subtree: true });
-  recordRendered(node);
+  walkInserted(node);
+}
+
+function walkInserted(el) {
+  if (hasAttr(el, "autofocus")) autofocusQueue.push(el);
+  if (hasAttr(el, "data-brazier-hook")) hookTouched.push({ node: el, subtree: false });
+  if (hasAttr(el, "data-brazier-stream")) streamContainersDirty = true;
+  recordElement(el);
+  for (let c = firstChildOf(el); c; c = nextSiblingOf(c)) {
+    if (nodeTypeOf(c) === 1) walkInserted(c);
+  }
 }
 
 // === What the view rendered ===
@@ -2580,13 +2939,14 @@ function inserted(node) {
 // render against the next, never the DOM. Brazier morphs the real DOM, so
 // it remembers, for each element, what the view last rendered on it:
 //
-// - renderedAttrs: the markup element whose attributes the element last
-//   took (an element of an old fragment, never changed, or a shallow copy
-//   made when the element was inserted). An attribute the element has and
-//   that markup did not is the browser's or a script's (`open` on a
-//   <details> the user opened, `aria-current` set by a script) and stays.
-//   An attribute the view rendered is set to its rendered value on every
-//   render, so drift from the markup is still undone.
+// - renderedAttrs: the attribute names the element last took (either an
+//   element of an old fragment, NO_RENDERED_ATTRS, a single attribute name
+//   string, or an array of attribute names recorded on insert without cloning
+//   DOM elements). An attribute the element has and that markup did not is
+//   the browser's or a script's (`open` on a <details> the user opened,
+//   `aria-current` set by a script) and stays. An attribute the view rendered
+//   is set to its rendered value on every render, so drift from the markup is
+//   still undone.
 // - renderedForm: the value (or checked state, or selected options) of a
 //   form control's markup when the morph last applied it. A control's value
 //   is written only when the view renders a different one, so a field the
@@ -2598,14 +2958,28 @@ function inserted(node) {
 // makes it match the markup, as before records existed, and records it.
 const renderedAttrs = new WeakMap();
 const renderedForm = new WeakMap();
+const NO_RENDERED_ATTRS = Object.freeze([]);
 
 function recordRendered(node) {
+  if (nodeTypeOf(node) !== 1) return;
   recordElement(node);
-  for (const el of queryAll(node, "*")) recordElement(el);
+  for (let c = firstChildOf(node); c; c = nextSiblingOf(c)) {
+    if (nodeTypeOf(c) === 1) recordRendered(c);
+  }
 }
 
 function recordElement(el) {
-  renderedAttrs.set(el, cloneOf(el, false));
+  const attrs = attributesOf(el);
+  const len = attrs.length;
+  if (len === 0) {
+    renderedAttrs.set(el, NO_RENDERED_ATTRS);
+  } else if (len === 1) {
+    renderedAttrs.set(el, attrs[0].name);
+  } else {
+    const names = new Array(len);
+    for (let i = 0; i < len; i++) names[i] = attrs[i].name;
+    renderedAttrs.set(el, names);
+  }
   const tag = tagNameOf(el);
   if (!isFormControlTag(tag)) return;
   renderedForm.set(el, formMarkupState(el));
@@ -2620,6 +2994,13 @@ function recordElement(el) {
       if (devMode) trace("morph.textarea_value_written", { name: getAttr(el, "name") || "" });
     }
   }
+}
+
+function hadRenderedAttr(previous, name) {
+  if (previous === NO_RENDERED_ATTRS) return false;
+  if (typeof previous === "string") return previous === name;
+  if (Array.isArray(previous)) return previous.includes(name);
+  return hasAttr(previous, name);
 }
 
 function isFormControlTag(tag) {
@@ -2665,10 +3046,15 @@ function morphNode(o, n) {
     unmountHookNode(o);
   }
   const wasContainer = hasAttr(o, "data-brazier-stream");
+  const prevStreamName = wasContainer ? getAttr(o, "data-brazier-stream") : null;
   const previous = renderedAttrs.get(o);
   if (morphAttributes(o, n, previous) && hasAttr(o, "data-brazier-hook")) hookTouched.push({ node: o, subtree: false });
   renderedAttrs.set(o, n);
-  if (hasAttr(o, "data-brazier-stream")) {
+  const isContainer = hasAttr(o, "data-brazier-stream");
+  if (wasContainer !== isContainer || (isContainer && prevStreamName !== getAttr(o, "data-brazier-stream"))) {
+    streamContainersDirty = true;
+  }
+  if (isContainer) {
     // A stream container: its children are the stream's items, which the
     // stream applier places after the render (renderStreamContainers). This
     // is LiveView's skipFromChildren for phx-update="stream". An element
@@ -2757,7 +3143,7 @@ function morphAttributes(o, n, previous) {
   for (let i = oldAttrs.length - 1; i >= 0; i--) {
     const nm = oldAttrs[i].name;
     if (hasAttr(n, nm) || (ignored !== null && ignored.has(nm))) continue;
-    if (previous !== undefined && !hasAttr(previous, nm)) {
+    if (previous !== undefined && !hadRenderedAttr(previous, nm)) {
       if (devMode) trace("morph.attribute_kept", { node: describeNode(o), name: nm });
       continue;
     }
