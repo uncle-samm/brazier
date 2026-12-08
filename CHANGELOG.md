@@ -25,6 +25,53 @@ approval, the `hex` environment has no required reviewer.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
+### Added
+
+- `brazier.supervised(app, port)`: builds an OTP supervision child specification
+  (`supervision.ChildSpecification(Nil)`) for embedding a Brazier app inside a
+  caller-owned supervision tree alongside background hubs or workers.
+- `effect.cancel_key(key)`: cancels a keyed effect (`effect.keyed(key, ...)`)
+  directly by its key string, stopping its owned process or pending timer and
+  invalidating its generation so late completions are dropped.
+- HTML attributes in `brazier/attribute`: `open`, `autocomplete`,
+  `autocapitalize`, `inputmode`, `maxlength`, `minlength`, and `spellcheck`.
+- `BRAZIER_ESBUILD` environment variable override in `brazier/build` so builds
+  can point to a pre-installed `esbuild` binary instead of invoking `npx`.
+
+### Changed
+
+- `effect.background` now inherits the calling process's `brazier/log` context
+  fields so background effect logs carry session/path metadata automatically.
+- **Server-side runtime & stream performance:**
+  - Short-circuit unchanged model broadcasts and syncs in O(1) (`=:=`), and
+    memoize `sync(state) -> encode_model` per runtime actor so `full_application`
+    updates that mutate only server-only fields skip JSON encoding, decoding, and
+    diffing while still flushing stream deltas.
+  - Coalesce bursts of up to 64 contiguous queued `EffectDispatched` messages
+    into a single model diff/broadcast and subscription reconciliation without
+    reordering across client events, disconnects, monitors, or timers.
+  - Deduplicate consecutive identical PubSub notifications (up to 1024) in the
+    subscription listener without reordering across commands or distinct payloads.
+  - Replace `stream_window`'s `List(String)` with an Okasaki two-list deque for
+    O(1) amortized appends, prepends, and sliding trims.
+- **Client-side morph, stream, and decoder performance:**
+  - Coalesce incoming server `patch` renders and stream DOM mutations into one
+    `requestAnimationFrame` (with hidden-tab `visibilitychange` and Node
+    `setTimeout(0)` fallbacks) while preserving synchronous `render_item` fault
+    validation (`4000`), synchronous local updates, and synchronous flush before
+    user events, navigation, or `model_sync`.
+  - Add validated O(1) zero-copy in-place stream store updates
+    (`applyEntryInPlace`), reuse a single `<template>` element, batch contiguous
+    stream inserts via `DocumentFragment`, replace per-element `cloneNode(false)`
+    + repeated `querySelectorAll` scans with a single walk and zero-clone
+    `renderedAttrs`, cache active `[data-brazier-stream]` containers, and gate
+    O(N) sibling verification and verbose patch logs behind `devMode`.
+  - Memoize generated record/union decoders (`wire_decode.memo`) and
+    `list`/`entries` decoders with JS `WeakMap`s so unchanged subtrees across
+    copy-on-write JSON patches return already-decoded Gleam values in O(1).
+
 ## [0.2.2] - 2026-12-02
 
 ### Added
