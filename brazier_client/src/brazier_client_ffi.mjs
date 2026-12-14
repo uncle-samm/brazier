@@ -612,6 +612,12 @@ function onDomEvent(event) {
   // a user interaction so handlers never run against stale closures or DOM.
   flushServerRender();
   assertRendered("a " + name + " event");
+  // The flush can replace the page while a hook on the old page reports.
+  // Its handler id may even belong to a different element on the new page.
+  if (!appRoot.contains(target)) {
+    trace("event.target_removed", { name, id: found[0].id });
+    return;
+  }
   runHandlers(name, event, found, event, false);
   renderIfDispatched();
 }

@@ -25,6 +25,11 @@ approval, the `hex` environment has no required reviewer.
 
 ## [Unreleased]
 
+### Fixed
+
+- The client drops an event if a pending render removes its target during
+  dispatch. A late Web Push report can no longer reach the next page's handlers.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

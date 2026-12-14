@@ -1066,5 +1066,9 @@
 - [x] Version 0.2.2 (an addition and a fix).
 - [ ] The app's own fields (Modorra's UI: the signed-in user) and a JSON handler: in the app, which owns its format.
 
+### Client events
+
+- [x] Drop an event if the pending render it flushes removes its target. The client harness covers a Web Push report arriving while a navigation waits for the next frame.
+
 ### Earlier milestones (1–116)
 Archived verbatim in [docs/archive/PROGRESS.md](archive/PROGRESS.md).

@@ -2528,6 +2528,29 @@ scenario("a live navigation replaces the page's nodes; a render on the same page
   assert.deepEqual(scrolls.slice(scrolled), ["top"], "an entry with no saved position starts at the top");
 });
 
+scenario("a hook report is dropped when flushing a navigation removes its target", async () => {
+  const view = (model) => model.page === "settings"
+    ? {
+        html: '<a href="/home">Home</a><div id="device" data-brazier-on-brazier-web-push="0.1"></div>',
+        handlers: [{ name: "brazier-web-push", id: "0.1", decode: () => ok({ report: true }) }],
+      }
+    : { html: "<h1>Home</h1>", handlers: [] };
+  await loadRuntime({ path: "/settings", view });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { page: "settings" });
+  const device = el("#device");
+  fire(el("a"), "click");
+  // The navigation's answer is queued for the next frame. The old page's
+  // device check finishes first, so dispatch itself renders the new page.
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/page", value: "home" }], version: 1, ack_clock: lastNavigate(s).clock, streams: [] });
+  assert.equal(el("#device"), device);
+  fire(device, "brazier-web-push", { bubbles: false });
+  assert.equal(el("h1").textContent, "Home");
+  assert.equal(s.events().length, 0);
+  assert.deepEqual(errorsMatching("No brazier-web-push handler"), []);
+});
+
 scenario("a navigation's page refills a stream container from its store and remounts item hooks", async () => {
   await loadRuntime({ path: "/a", ...streamsApp() });
   const s = sockets[0];
