@@ -612,13 +612,19 @@ function onDomEvent(event) {
   // a user interaction so handlers never run against stale closures or DOM.
   flushServerRender();
   assertRendered("a " + name + " event");
-  // The flush can replace the page while a hook on the old page reports.
-  // Its handler id may even belong to a different element on the new page.
-  if (!appRoot.contains(target)) {
-    trace("event.target_removed", { name, id: found[0].id });
-    return;
+  // A button can survive the child that was clicked. Keep its place in
+  // the original event path, but read its handler id at its new position.
+  const attr = "data-brazier-on-" + name;
+  const current = [];
+  for (const { el, id } of found) {
+    if (!appRoot.contains(el) || !hasAttr(el, attr)) {
+      trace("event.target_removed", { name, id });
+      continue;
+    }
+    current.push(handlerTarget(el, getAttr(el, attr)));
   }
-  runHandlers(name, event, found, event, false);
+  if (current.length === 0) return;
+  runHandlers(name, event, current, event, false);
   renderIfDispatched();
 }
 

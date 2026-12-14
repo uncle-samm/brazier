@@ -1068,7 +1068,7 @@
 
 ### Client events
 
-- [x] Drop an event if the pending render it flushes removes its target. The client harness covers a Web Push report arriving while a navigation waits for the next frame.
+- [x] After a pending render, look up each surviving handler element by its current ID. The client harness covers a late Web Push report during navigation, a button whose child is replaced and a keyed button that moves.
 
 ### Earlier milestones (1–116)
 Archived verbatim in [docs/archive/PROGRESS.md](archive/PROGRESS.md).

@@ -3773,6 +3773,43 @@ scenario("a local DOM event flushes a queued server patch first and local update
   assert.equal(el("button").textContent, "5:2");
 });
 
+scenario("a click reaches its button when the pending render replaces the clicked child", async () => {
+  const view = (model) => ({
+    html: `<button data-brazier-on-click="0">${model.busy ? "<i>Busy</i>" : "<span>Save</span>"}</button>`,
+    handlers: [{ name: "click", id: "0", decode: () => ok({ busy: model.busy }) }],
+  });
+  await loadRuntime({ view });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { busy: false });
+  const button = el("button");
+  const child = el("span");
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/busy", value: true }], version: 1, ack_clock: 0, streams: [] });
+  fire(child, "click");
+  assert.equal(el("button"), button);
+  assert.equal(child.parentNode, null);
+  assert.deepEqual(s.msgs(), [{ busy: true }]);
+});
+
+scenario("a click follows a keyed button when the pending render moves its handler id", async () => {
+  const view = ({ items }) => ({
+    html: "<div>" + items.map((key, i) =>
+      `<button data-brazier-key="${key}" data-brazier-on-click="0.${i}">${key}</button>`
+    ).join("") + "</div>",
+    handlers: items.map((key, i) => ({ name: "click", id: `0.${i}`, decode: () => ok({ picked: key }) })),
+  });
+  await loadRuntime({ view });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { items: ["a", "b"] });
+  const button = el('[data-brazier-key="b"]');
+  s.deliver({ type: "patch", ops: [{ op: "add", path: "/items/0", value: "x" }], version: 1, ack_clock: 0, streams: [] });
+  fire(button, "click");
+  assert.equal(el('[data-brazier-key="b"]'), button);
+  assert.deepEqual(s.msgs(), [{ picked: "b" }]);
+  assert.equal(s.events()[0].handler_id, "0.2");
+});
+
 scenario("hidden tabs and visibilitychange transitions flush coalesced patches via timer without stalling", async () => {
   await loadRuntime({ view: counterView, visibilityState: "hidden" });
   const s = sockets[0];
