@@ -1066,5 +1066,9 @@
 - [x] Version 0.2.2 (an addition and a fix).
 - [ ] The app's own fields (Modorra's UI: the signed-in user) and a JSON handler: in the app, which owns its format.
 
+### Client events
+
+- [x] After a pending render, look up each surviving handler element by its current ID. The client harness covers a late Web Push report during navigation, a button whose child is replaced and a keyed button that moves.
+
 ### Earlier milestones (1–116)
 Archived verbatim in [docs/archive/PROGRESS.md](archive/PROGRESS.md).

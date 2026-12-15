@@ -25,6 +25,13 @@ approval, the `hex` environment has no required reviewer.
 
 ## [Unreleased]
 
+### Fixed
+
+- After a pending render, the client dispatches events to the original handler
+  elements that remain, using their current handler IDs. A late Web Push report
+  cannot reach the next page's handlers, and a click follows a keyed button
+  when it moves or its contents change.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
