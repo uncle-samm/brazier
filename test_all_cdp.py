@@ -1003,8 +1003,20 @@ def kill_server_group(proc):
 def pause_server(paused):
     """Stop the server's process group where it is, or let it go on: a
     server that is there and silent, so what the page shows while it waits
-    can be read without racing the answer."""
-    os.killpg(os.getpgid(server_proc.pid), signal.SIGSTOP if paused else signal.SIGCONT)
+    can be read without racing the answer. The signal returns before every
+    thread has stopped, and a busy machine's server can answer one more
+    request until then, so a pause waits for `ps` to say so."""
+    group = os.getpgid(server_proc.pid)
+    os.killpg(group, signal.SIGSTOP if paused else signal.SIGCONT)
+    deadline = time.time() + WAIT_SECONDS
+    while paused:
+        listed = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], stdout=subprocess.PIPE, text=True, check=True).stdout
+        states = [row.split()[1] for row in listed.splitlines() if row.split()[0] == str(group)]
+        if states and all(state.startswith("T") for state in states):
+            return
+        if time.time() >= deadline:
+            raise RuntimeError(f"The server's process group {group} did not stop: {states}")
+        time.sleep(0.01)
 
 def report_server_failure(name, why):
     print(f"  * {name}: {why}. Last {SERVER_LOG_LINES} lines of its output:")

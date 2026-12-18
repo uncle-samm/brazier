@@ -1096,7 +1096,9 @@
   be told on the client, so the server now says it (`synced`).
 - The suite pauses the server's process (`pause_server`) to read what a page
   shows while it waits. A paused server answers no close handshake, so the
-  reconnect check drops the socket with `brazierClient.reconnect()`.
+  reconnect check drops the socket with `brazierClient.reconnect()`. A
+  server can answer one more request just after `SIGSTOP` (4 of 60 tries on a
+  busy host), so `pause_server` waits until `ps` says the group has stopped.
 - `navigator.onLine` can be false in a browser that is connected (one behind a
   bridge). It only chooses between the words `offline` and `reconnecting`; it
   never stops a try.
