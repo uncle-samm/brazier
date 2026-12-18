@@ -25,6 +25,8 @@ approval, the `hex` environment has no required reviewer.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 The connection, every event on its way and every navigation now show on the
 page by themselves, and `brazier/async` holds a value that arrives later.
 [docs/LOADING.md](docs/LOADING.md) has all of it.
