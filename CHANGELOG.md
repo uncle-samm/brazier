@@ -79,6 +79,10 @@ page by themselves, and `brazier/async` holds a value that arrives later.
 - A message the server refuses without acknowledging it (`Invalid message`,
   `Invalid event ops`, `Invalid page path`) is followed by a full sync, as the
   rate limit's refusal was, so the page cannot go on showing what was refused.
+- After a pending render, the client dispatches events to the original handler
+  elements that remain, using their current handler IDs. A late Web Push report
+  cannot reach the next page's handlers, and a click follows a keyed button
+  when it moves or its contents change.
 
 ## [0.3.0] - 2026-12-08
 

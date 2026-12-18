@@ -1085,7 +1085,7 @@
 - [x] **Navigation**: `data-brazier-navigating` until the route is rendered.
 - [x] **`brazier/async`** with its codec, and lint rule 11
   (`async-state-hidden`).
-- [x] **Tests**: 37 new client scenarios (143), `async_test`,
+- [x] **Tests**: 39 new client scenarios (148), `async_test`,
   `connection_test` (its defaults are compared with the client's),
   `examples/loading` in the browser suite.
 - Found by the browser suite: a socket the client closes over a dead network
@@ -1102,6 +1102,10 @@
 - `navigator.onLine` can be false in a browser that is connected (one behind a
   bridge). It only chooses between the words `offline` and `reconnecting`; it
   never stops a try.
+
+### Client events
+
+- [x] After a pending render, look up each surviving handler element by its current ID. The client harness covers a late Web Push report during navigation, a button whose child is replaced and a keyed button that moves.
 
 ### Earlier milestones (1–116)
 Archived verbatim in [docs/archive/PROGRESS.md](archive/PROGRESS.md).

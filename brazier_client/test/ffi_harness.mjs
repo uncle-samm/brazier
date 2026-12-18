@@ -2563,6 +2563,29 @@ scenario("a live navigation replaces the page's nodes; a render on the same page
   assert.deepEqual(scrolls.slice(scrolled), ["top"], "an entry with no saved position starts at the top");
 });
 
+scenario("a hook report is dropped when flushing a navigation removes its target", async () => {
+  const view = (model) => model.page === "settings"
+    ? {
+        html: '<a href="/home">Home</a><div id="device" data-brazier-on-brazier-web-push="0.1"></div>',
+        handlers: [{ name: "brazier-web-push", id: "0.1", decode: () => ok({ report: true }) }],
+      }
+    : { html: "<h1>Home</h1>", handlers: [] };
+  await loadRuntime({ path: "/settings", view });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { page: "settings" });
+  const device = el("#device");
+  fire(el("a"), "click");
+  // The navigation's answer is queued for the next frame. The old page's
+  // device check finishes first, so dispatch itself renders the new page.
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/page", value: "home" }], version: 1, ack_clock: lastNavigate(s).clock, streams: [] });
+  assert.equal(el("#device"), device);
+  fire(device, "brazier-web-push", { bubbles: false });
+  assert.equal(el("h1").textContent, "Home");
+  assert.equal(s.events().length, 0);
+  assert.deepEqual(errorsMatching("No brazier-web-push handler"), []);
+});
+
 scenario("a navigation's page refills a stream container from its store and remounts item hooks", async () => {
   await loadRuntime({ path: "/a", ...streamsApp() });
   const s = sockets[0];
@@ -3785,6 +3808,43 @@ scenario("a local DOM event flushes a queued server patch first and local update
   assert.equal(el("button").textContent, "5:2");
 });
 
+scenario("a click reaches its button when the pending render replaces the clicked child", async () => {
+  const view = (model) => ({
+    html: `<button data-brazier-on-click="0">${model.busy ? "<i>Busy</i>" : "<span>Save</span>"}</button>`,
+    handlers: [{ name: "click", id: "0", decode: () => ok({ busy: model.busy }) }],
+  });
+  await loadRuntime({ view });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { busy: false });
+  const button = el("button");
+  const child = el("span");
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/busy", value: true }], version: 1, ack_clock: 0, streams: [] });
+  fire(child, "click");
+  assert.equal(el("button"), button);
+  assert.equal(child.parentNode, null);
+  assert.deepEqual(s.msgs(), [{ busy: true }]);
+});
+
+scenario("a click follows a keyed button when the pending render moves its handler id", async () => {
+  const view = ({ items }) => ({
+    html: "<div>" + items.map((key, i) =>
+      `<button data-brazier-key="${key}" data-brazier-on-click="0.${i}">${key}</button>`
+    ).join("") + "</div>",
+    handlers: items.map((key, i) => ({ name: "click", id: `0.${i}`, decode: () => ok({ picked: key }) })),
+  });
+  await loadRuntime({ view });
+  const s = sockets[0];
+  s.open();
+  sync(s, 0, { items: ["a", "b"] });
+  const button = el('[data-brazier-key="b"]');
+  s.deliver({ type: "patch", ops: [{ op: "add", path: "/items/0", value: "x" }], version: 1, ack_clock: 0, streams: [] });
+  fire(button, "click");
+  assert.equal(el('[data-brazier-key="b"]'), button);
+  assert.deepEqual(s.msgs(), [{ picked: "b" }]);
+  assert.equal(s.events()[0].handler_id, "0.2");
+});
+
 scenario("hidden tabs and visibilitychange transitions flush coalesced patches via timer without stalling", async () => {
   await loadRuntime({ view: counterView, visibilityState: "hidden" });
   const s = sockets[0];
@@ -4604,6 +4664,60 @@ scenario("online-only is read from the page the click is handled on", async () =
   sockets[0].serverClose(1006);
   advance(700);
   assert.equal(refusals().length, 1);
+});
+
+// A pending render moves #b's handler id and removes #gone, which is inside
+// the #outer that stays. Both buttons and #outer have a click handler.
+const movingView = (model) => ({
+  html:
+    `<div>${model.count > 0 ? '<button data-brazier-key="x" data-brazier-on-click="0.0">x</button>' : ""}` +
+    `<button id="b" data-brazier-key="b" data-brazier-online-only="" data-brazier-on-click="0.${model.count}">b</button></div>` +
+    `<div id="outer" data-brazier-on-click="1">${model.count > 0 ? "" : '<button id="gone" data-brazier-on-click="1.0">gone</button>'}</div>`,
+  handlers: [
+    ...(model.count > 0 ? [{ name: "click", id: "0.0", decode: () => ok({ picked: "x" }) }] : []),
+    { name: "click", id: `0.${model.count}`, decode: () => ok({ picked: "b" }) },
+    { name: "click", id: "1", decode: () => ok({ picked: "outer" }) },
+    ...(model.count > 0 ? [] : [{ name: "click", id: "1.0", decode: () => ok({ picked: "gone" }) }]),
+  ],
+});
+
+function pendingMove(s) {
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 1 }], version: 1, ack_clock: 0, streams: [] });
+}
+
+scenario("a handler element the pending render removed is dropped, and the one around it is sent and marked", async () => {
+  await connected({ view: movingView });
+  const s = sockets[0];
+  const gone = el("#gone");
+  pendingMove(s);
+  fire(gone, "click");
+  assert.equal(gone.parentNode, null);
+  assert.deepEqual(s.msgs(), [{ picked: "outer" }]);
+  assert.equal(loading("#outer"), "click");
+  assert.equal(gone.hasAttribute("data-brazier-loading"), false);
+  assert.equal(html("data-brazier-pending"), "1");
+  patch(s, 1, [], 1);
+  assert.equal(loading("#outer"), null);
+  assert.equal(html("data-brazier-pending"), null);
+});
+
+scenario("a button whose handler id the pending render moved is marked, and refused while away if online-only", async () => {
+  await connected({ view: movingView });
+  const s = sockets[0];
+  const button = el("#b");
+  pendingMove(s);
+  fire(button, "click");
+  assert.equal(el("#b"), button);
+  assert.equal(s.events()[0].handler_id, "0.1");
+  assert.deepEqual(s.msgs(), [{ picked: "b" }]);
+  assert.equal(loading("#b"), "click");
+  patch(s, 1, [], 1);
+  assert.equal(loading("#b"), null);
+  s.serverClose(1006);
+  advance(700);
+  assert.equal(fire(button, "click").defaultPrevented, true);
+  assert.deepEqual(refusals().map((r) => r.target.id), ["b"]);
+  assert.equal(s.msgs().length, 1);
 });
 
 let failures = 0;

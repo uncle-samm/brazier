@@ -686,18 +686,36 @@ function onDomEvent(event) {
     // Ensure any coalesced server patch or stream update renders before handling
     // a user interaction so handlers never run against stale closures or DOM.
     flushServerRender();
+    found = survivingTargets(name, found);
   }
+  // After the flush, since the origin is read from the page the event is
+  // handled on, and after survivingTargets, which makes the targets anew.
   for (const f of found) f.origin = originOf(name, f.el, event.submitter || null);
-  if (!clientInitialized) {
-    found = admittedTargets(name, event, found);
-    if (found.length > 0) enqueueEarlyEvent(name, event, found);
-    return;
-  }
   found = admittedTargets(name, event, found);
   if (found.length === 0) return;
+  if (!clientInitialized) {
+    enqueueEarlyEvent(name, event, found);
+    return;
+  }
   assertRendered("a " + name + " event");
   runHandlers(name, event, found, event, false);
   renderIfDispatched();
+}
+
+// The targets still on the page after a render. A button can survive the
+// child that was clicked: it keeps its place in the original event path, but
+// its handler id is read again at its new position.
+function survivingTargets(name, found) {
+  const attr = "data-brazier-on-" + name;
+  const current = [];
+  for (const { el, id } of found) {
+    if (!appRoot.contains(el) || !hasAttr(el, attr)) {
+      trace("event.target_removed", { name, id });
+      continue;
+    }
+    current.push(handlerTarget(el, getAttr(el, attr)));
+  }
+  return current;
 }
 
 // Run the handlers of `targets` (innermost first, see handlerTarget) against
