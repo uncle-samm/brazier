@@ -612,7 +612,19 @@ function onDomEvent(event) {
   // a user interaction so handlers never run against stale closures or DOM.
   flushServerRender();
   assertRendered("a " + name + " event");
-  runHandlers(name, event, found, event, false);
+  // A button can survive the child that was clicked. Keep its place in
+  // the original event path, but read its handler id at its new position.
+  const attr = "data-brazier-on-" + name;
+  const current = [];
+  for (const { el, id } of found) {
+    if (!appRoot.contains(el) || !hasAttr(el, attr)) {
+      trace("event.target_removed", { name, id });
+      continue;
+    }
+    current.push(handlerTarget(el, getAttr(el, attr)));
+  }
+  if (current.length === 0) return;
+  runHandlers(name, event, current, event, false);
   renderIfDispatched();
 }
 
