@@ -20,8 +20,11 @@
 /// 10. No Unicode case folding (`string.lowercase`, `string.uppercase`,
 ///     `string.capitalise`) in `src/` outside `case_folding_allowed`
 ///     (`unicode-case-folding`, see `check_case_folding`)
+/// 11. A `case` over a `brazier/async` value names its states and shows
+///     something for `Loading` and `Failed` (`async-state-hidden`, see
+///     `check_async_cases`)
 ///
-/// The AST rules (1, 2, 4, 8 and 10) visit every statement and expression of a
+/// The AST rules (1, 2, 4, 8, 10 and 11) visit every statement and expression of a
 /// function body at any depth (see `body_nodes`): code inside `use`
 /// callbacks, `assert`s, case guards, record updates, captures, bit arrays
 /// and `as` messages is checked like any other.
@@ -353,6 +356,7 @@ pub fn lint_source(file_path: String, source: String) -> List(Violation) {
         check_let_assert_messages(file_path, source, module)
       let case_folding_violations =
         check_case_folding(file_path, source, module, case_folding_allowed)
+      let async_violations = check_async_cases(file_path, source, module)
       list.flatten([
         todo_violations,
         logging_violations,
@@ -361,6 +365,7 @@ pub fn lint_source(file_path: String, source: String) -> List(Violation) {
         discard_violations,
         assert_message_violations,
         case_folding_violations,
+        async_violations,
       ])
     }
     Error(err) -> [parse_error_violation(file_path, source, err)]
@@ -505,8 +510,17 @@ fn check_case_folding(
 /// The name `import gleam/string` binds for qualified access: `string`, or
 /// its `as` alias. `as _` binds none.
 fn import_qualifier(def: glance.Definition(glance.Import)) -> List(String) {
+  qualifier_or(def, "string")
+}
+
+/// The name an import binds for qualified access: `name`, the last segment
+/// of its path, or its `as` alias.
+fn qualifier_or(
+  def: glance.Definition(glance.Import),
+  name: String,
+) -> List(String) {
   case def.definition.alias {
-    option.None -> ["string"]
+    option.None -> [name]
     option.Some(glance.Named(alias)) -> [alias]
     option.Some(glance.Discarded(_)) -> []
   }
@@ -679,6 +693,181 @@ fn parse_allow_discard(line: String) -> DiscardOptOut {
         _ -> OptOutWithReason
       }
     }
+  }
+}
+
+const async_path = "brazier/async"
+
+/// The states a page must not hide: one with nothing on screen while it
+/// loads looks broken, and a failure nobody sees is one nobody can act on.
+const shown_states = ["Loading", "Failed"]
+
+/// Flag a `case` over a `brazier/async` value that hides a state:
+///
+/// - an arm for `Loading` or `Failed` whose body is only `element.none()`;
+/// - a catch-all arm (`_` or a variable) with that body, in a `case` with
+///   no arm of its own for `Loading` or for `Failed`.
+///
+/// A `case` is over an async value when one of its patterns names a
+/// constructor of `brazier/async`, as the file imports it. Only an arm that
+/// renders nothing is flagged: a catch-all in `update`, or one that shows
+/// something, may be right.
+///
+/// The linter works on the untyped AST: it sees `element.none()` written as
+/// the arm's body, not a function that returns it.
+fn check_async_cases(
+  file_path: String,
+  source: String,
+  module: glance.Module,
+) -> List(Violation) {
+  let async_imports =
+    list.filter(module.imports, fn(def) { def.definition.module == async_path })
+  let none_imports =
+    list.filter(module.imports, fn(def) {
+      def.definition.module == "brazier/element"
+    })
+  let names =
+    AsyncNames(
+      qualifiers: list.flat_map(async_imports, qualifier_or(_, "async")),
+      unqualified: unqualified_values(async_imports),
+      none_qualifiers: list.flat_map(none_imports, qualifier_or(_, "element")),
+      none_unqualified: unqualified_values(none_imports)
+        |> list.filter(fn(entry) { entry.1 == "none" }),
+    )
+  case async_imports {
+    [] -> []
+    [_, ..] ->
+      list.flat_map(module.functions, fn(def) {
+        let func = def.definition
+        body_nodes(func.body)
+        |> list.flat_map(fn(node) {
+          case node {
+            ExpressionNode(glance.Case(clauses:, ..)) ->
+              async_case_violations(
+                file_path,
+                source,
+                names,
+                func.name,
+                clauses,
+              )
+            ExpressionNode(_) | StatementNode(_) -> []
+          }
+        })
+      })
+  }
+}
+
+/// How one file names the constructors of `brazier/async` and
+/// `element.none`: the module qualifiers, and the unqualified names as
+/// #(name in this file, name in its module).
+type AsyncNames {
+  AsyncNames(
+    qualifiers: List(String),
+    unqualified: List(#(String, String)),
+    none_qualifiers: List(String),
+    none_unqualified: List(#(String, String)),
+  )
+}
+
+fn unqualified_values(
+  imports: List(glance.Definition(glance.Import)),
+) -> List(#(String, String)) {
+  list.flat_map(imports, fn(def) {
+    list.map(def.definition.unqualified_values, fn(value) {
+      #(option.unwrap(value.alias, value.name), value.name)
+    })
+  })
+}
+
+fn async_case_violations(
+  file_path: String,
+  source: String,
+  names: AsyncNames,
+  function: String,
+  clauses: List(glance.Clause),
+) -> List(Violation) {
+  let states = fn(clause: glance.Clause) {
+    list.flatten(clause.patterns) |> list.filter_map(async_state(names, _))
+  }
+  let named = list.flat_map(clauses, states)
+  // Only what a catch-all is the one arm for is hidden by it.
+  let unnamed =
+    list.filter(shown_states, fn(state) { !list.contains(named, state) })
+  list.flat_map(clauses, fn(clause) {
+    let hidden = case is_element_none(names, clause.body), named {
+      True, [_, ..] ->
+        case list.any(clause.patterns, list.all(_, is_catch_all)) {
+          True -> unnamed
+          False -> list.filter(shown_states, list.contains(states(clause), _))
+        }
+      _, _ -> []
+    }
+    case hidden {
+      [] -> []
+      [_, ..] -> [
+        Violation(
+          file: file_path,
+          location: source_location.format_span(source, clause.body.location),
+          rule: "async-state-hidden",
+          message: "Function `"
+            <> function
+            <> "` renders nothing for the async state "
+            <> string.join(hidden, " and ")
+            <> ". Show that the value is loading, or why it failed; `async.view` asks for every state.",
+        ),
+      ]
+    }
+  })
+}
+
+/// The `brazier/async` constructor a pattern names, if it names one.
+fn async_state(
+  names: AsyncNames,
+  pattern: glance.Pattern,
+) -> Result(String, Nil) {
+  case pattern {
+    glance.PatternVariant(module: option.Some(qualifier), constructor:, ..) ->
+      case list.contains(names.qualifiers, qualifier) {
+        True -> Ok(constructor)
+        False -> Error(Nil)
+      }
+    glance.PatternVariant(module: option.None, constructor:, ..) ->
+      list.key_find(names.unqualified, constructor)
+    glance.PatternAssignment(pattern:, ..) -> async_state(names, pattern)
+    glance.PatternInt(..)
+    | glance.PatternFloat(..)
+    | glance.PatternString(..)
+    | glance.PatternDiscard(..)
+    | glance.PatternVariable(..)
+    | glance.PatternTuple(..)
+    | glance.PatternList(..)
+    | glance.PatternConcatenate(..)
+    | glance.PatternBitString(..) -> Error(Nil)
+  }
+}
+
+fn is_catch_all(pattern: glance.Pattern) -> Bool {
+  case pattern {
+    glance.PatternDiscard(..) | glance.PatternVariable(..) -> True
+    _ -> False
+  }
+}
+
+/// Whether an expression is `element.none()`, as the file imports it.
+fn is_element_none(names: AsyncNames, expression: glance.Expression) -> Bool {
+  case expression {
+    glance.Call(
+      function: glance.FieldAccess(
+        container: glance.Variable(name: qualifier, ..),
+        label: "none",
+        ..,
+      ),
+      arguments: [],
+      ..,
+    ) -> list.contains(names.none_qualifiers, qualifier)
+    glance.Call(function: glance.Variable(name:, ..), arguments: [], ..) ->
+      list.key_find(names.none_unqualified, name) == Ok("none")
+    _ -> False
   }
 }
 

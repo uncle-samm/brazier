@@ -5,6 +5,7 @@
 /// changes them runs on a fresh peer node and never touches this VM's
 /// state. The checks of a given value run here. Unhappy paths first.
 import brazier/cluster/peer.{Timeout}
+import brazier/connection
 import brazier/effect
 import brazier/error
 import brazier/html
@@ -161,6 +162,7 @@ fn ssr_config() -> ssr.SsrConfig(Model, Nil) {
     secret_key: "test-secret-key-at-least-32-chars-long!!",
     head_html: None,
     dev_mode: True,
+    connection: connection.default_config(),
     recovery_encoder: None,
     stream_limits: stream_window.default_limits(),
     stream_names: [],

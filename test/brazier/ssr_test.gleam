@@ -1,4 +1,5 @@
 import brazier/auth
+import brazier/connection
 import brazier/cookie
 import brazier/effect
 import brazier/element
@@ -59,6 +60,7 @@ fn test_config() -> ssr.SsrConfig(TestModel, TestMsg) {
     secret_key: test_secret,
     head_html: option.None,
     dev_mode: False,
+    connection: connection.default_config(),
     recovery_encoder: option.None,
     stream_limits: stream_window.default_limits(),
     stream_names: [],
@@ -114,6 +116,17 @@ fn render_path(
 }
 
 // --- Tests ---
+
+pub fn changed_connection_settings_are_on_the_app_root_test() {
+  let changed = connection.Config(..connection.default_config(), quiet_ms: 1500)
+  let page = render(ssr.SsrConfig(..test_config(), connection: changed)).html
+  assert string.contains(
+    page,
+    " data-brazier-connection-config=\"{&quot;quiet_ms&quot;:1500,",
+  )
+  // The client has the default settings built in.
+  assert !string.contains(render(test_config()).html, "connection-config")
+}
 
 pub fn render_page_produces_html_test() {
   let page = render(test_config())

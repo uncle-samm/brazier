@@ -25,6 +25,50 @@ approval, the `hex` environment has no required reviewer.
 
 ## [Unreleased]
 
+The connection, every event on its way and every navigation now show on the
+page by themselves, and `brazier/async` holds a value that arrives later.
+[docs/LOADING.md](docs/LOADING.md) has all of it.
+
+### Added
+
+- The client keeps `data-brazier-connection` (`connecting`, `connected`,
+  `reconnecting`, `offline` or `error`), `data-brazier-pending` (how many
+  events and navigations wait for an answer) and `data-brazier-navigating` on
+  `<html>`, and dispatches `brazier:connection` on `window` when the state
+  changes. A loss shorter than 700 ms is not shown.
+- An element whose click, double click, submit or change is on its way has
+  `data-brazier-loading` and `aria-busy="true"` until the server has
+  acknowledged that event.
+- `attribute.disable_while_loading()` and `attribute.loading_text(text)`.
+- `attribute.online_only()`: the element's events are refused while the page
+  is disconnected, never sent late. `brazier:refused` tells the page.
+- `brazier.connection(app, config)` and `brazier/connection`: the quiet
+  period, the reconnect waits, the connect timeout and the heartbeat.
+- `window.brazierClient.connection()` and `window.brazierClient.reconnect()`.
+- `brazier/async`: `Async(value, error)`, which the Model can hold, with
+  `load`, `from_result`, `map`, `map_error`, `value`, `is_loading` and `view`.
+- The lint rule `async-state-hidden`.
+
+### Changed
+
+- The client reconnects sooner after a lost network or server: first after
+  250 to 500 ms, and at least every 5 s, where it was 1 to 2 s and up to 31 s.
+  A server that answers and refuses is tried as before, and so is everything
+  in a hidden tab. A tab that is looked at again or comes online tries at
+  once.
+- The client finds a connection that no longer answers: it opens a new one
+  when a heartbeat has no answer within 8 s, or a connect takes more than
+  10 s. It sends a heartbeat every 15 s, where it was 30 s.
+- `brazier.start` refuses a `ws_idle_timeout_ms` of 15 s or less unless
+  `brazier.connection` sets a shorter `heartbeat_ms`. Such a server closed
+  every quiet connection before.
+
+### Fixed
+
+- A message the server refuses without acknowledging it (`Invalid message`,
+  `Invalid event ops`, `Invalid page path`) is followed by a full sync, as the
+  rate limit's refusal was, so the page cannot go on showing what was refused.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

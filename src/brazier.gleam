@@ -56,6 +56,7 @@
 import brazier/api
 import brazier/application
 import brazier/cluster as brazier_cluster
+import brazier/connection
 import brazier/effect.{type Effect}
 import brazier/element.{type Element}
 import brazier/error
@@ -168,6 +169,7 @@ pub opaque type App(state, model, local, msg) {
     api_handler: Option(fn(api.Request) -> Option(api.Response)),
     ws_auth: Option(fn(api.Request) -> Result(Nil, String)),
     dev_mode: Bool,
+    connection: connection.Config,
     pubsub: pubsub.PubSubConfig,
     cluster: Option(brazier_cluster.ClusterConfig),
     presence: Option(presence_watch.Watch(state, msg)),
@@ -261,6 +263,7 @@ fn new_app(
     api_handler: None,
     ws_auth: None,
     dev_mode: False,
+    connection: connection.default_config(),
     pubsub: pubsub.default_config(),
     cluster: None,
     presence: None,
@@ -435,6 +438,17 @@ pub fn dev_mode(
   enabled: Bool,
 ) -> App(state, model, local, msg) {
   App(..app, dev_mode: enabled)
+}
+
+/// Change how the browser keeps its connection: how long it may be away
+/// before the page says so, how soon it tries again, and how a dead
+/// connection is found. Start from `connection.default_config()`. Settings
+/// that cannot work are a `ConfigError` from `start`.
+pub fn connection(
+  app: App(state, model, local, msg),
+  config: connection.Config,
+) -> App(state, model, local, msg) {
+  App(..app, connection: config)
 }
 
 /// Configure PubSub (partitions, pool size, limits). Start from
@@ -675,7 +689,7 @@ pub fn start(
 }
 
 /// The application config for an app and its codec. Fails when the app has
-/// no `secret_key`.
+/// no `secret_key`, or connection settings that cannot work.
 @internal
 pub fn to_config(
   app: App(state, model, local, msg),
@@ -683,6 +697,7 @@ pub fn to_config(
   port: Int,
 ) -> Result(application.AppConfig(state, msg), error.BrazierError) {
   use secret_key <- result.try(require_secret_key(app.secret_key))
+  use Nil <- result.try(check_connection(app.connection, app.security_limits))
   let sync = app.sync
   let init_local = local.init(app.local)
   let encode_model = runtime.memoize_sync_encoder(sync, codec.encode_model)
@@ -717,6 +732,7 @@ pub fn to_config(
     api_handler: app.api_handler,
     ws_auth: app.ws_auth,
     dev_mode: app.dev_mode,
+    connection: app.connection,
     pubsub: app.pubsub,
     cluster: app.cluster,
     presence: app.presence,
@@ -738,6 +754,21 @@ fn require_secret_key(
     None -> {
       log.error("brazier", missing_secret_key_reason)
       Error(error.ConfigError(reason: missing_secret_key_reason))
+    }
+  }
+}
+
+fn check_connection(
+  config: connection.Config,
+  limits: transport.SecurityLimits,
+) -> Result(Nil, error.BrazierError) {
+  case
+    connection.validate(config, ws_idle_timeout_ms: limits.ws_idle_timeout_ms)
+  {
+    Ok(Nil) -> Ok(Nil)
+    Error(reason) -> {
+      log.error("brazier", reason)
+      Error(error.ConfigError(reason:))
     }
   }
 }

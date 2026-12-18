@@ -593,7 +593,7 @@ fn collect_attributes(
           // `srcdoc`, a reserved `data-brazier-*` name or an animation of
           // `href` is a bug in the view.
           let assert True = is_allowed_attribute(name, value)
-            as "brazier/internal/render: attribute refused by the name policy (on*, srcdoc, data-brazier-* other than -hook, -hook-watch, -preserve-children and -external, attributeName=href, or characters outside a-z A-Z 0-9 - _ : .)"
+            as "brazier/internal/render: attribute refused by the name policy (on*, srcdoc, data-brazier-* other than -hook, -hook-watch, -preserve-children, -ignore-attributes, -external, -online-only, -disable-while-loading and -loading-text, attributeName=href, or characters outside a-z A-Z 0-9 - _ : .)"
           case checked_value(name, value) {
             Error(Nil) -> acc
             Ok(value) -> #(merge_plain(plain, name, value), events)
@@ -721,7 +721,9 @@ pub fn is_valid_attribute_name(name: String) -> Bool {
 
 /// The prefix of the attributes Brazier's client reads and the render or the
 /// client sets: `data-brazier-key`, `-stream`, `-on-<event>`,
-/// `-prevent-<event>`, `-dev`, `-dev-build`, `-error` and `-error-notice`.
+/// `-prevent-<event>`, `-dev`, `-dev-build`, `-connection-config`,
+/// `-connection`, `-pending`, `-navigating`, `-loading`, `-error` and
+/// `-error-notice`.
 /// An app that set one would steer the client: a forged `-on-click` sends a
 /// handler id the view never rendered, a forged `-stream` makes the client
 /// patch an element that is not a container. So the whole prefix is
@@ -733,11 +735,15 @@ pub const reserved_prefix = "data-brazier-"
 
 /// The `data-brazier-*` names that are app API, which the name policy
 /// allows: `attribute.hook`, `attribute.watch`, `attribute.ignore_updates`,
-/// `attribute.ignore_attributes` and the link attribute that opts out of
-/// client navigation (docs/ROUTING.md). Lowercase.
+/// `attribute.ignore_attributes`, `attribute.online_only`,
+/// `attribute.disable_while_loading`, `attribute.loading_text` and the link
+/// attribute that opts out of client navigation (docs/ROUTING.md).
+/// Lowercase.
 pub const app_attributes = [
   "data-brazier-external", "data-brazier-hook", "data-brazier-hook-watch",
   "data-brazier-preserve-children", "data-brazier-ignore-attributes",
+  "data-brazier-online-only", "data-brazier-disable-while-loading",
+  "data-brazier-loading-text",
 ]
 
 /// The attribute that marks a stream's container. Only the render of a

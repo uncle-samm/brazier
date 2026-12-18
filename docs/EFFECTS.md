@@ -11,6 +11,7 @@ randomness and any other BEAM-only code.
 
 ```gleam
 import brazier
+import brazier/async.{type Async}
 import brazier/effect.{type Effect}
 import brazier/element.{type Element}
 import brazier/event
@@ -18,34 +19,42 @@ import brazier/html
 import gleam/list
 
 pub type Model {
-  Model(loading: Bool, items: List(String))
+  Model(items: Async(List(String), String))
 }
 
 pub type Msg {
-  ItemsLoaded(List(String))
+  ItemsLoaded(Result(List(String), String))
   Save(String)
 }
 
 fn init(_ctx: brazier.Context) -> Result(#(Model, Effect(Msg)), brazier.InitError) {
   Ok(#(
-    Model(loading: True, items: []),
+    Model(items: async.Loading),
     effect.background(fn(dispatch) { dispatch(ItemsLoaded(load_items())) }),
   ))
 }
 
 fn update(model: Model, msg: Msg) -> #(Model, Effect(Msg)) {
   case msg {
-    ItemsLoaded(items) -> #(Model(loading: False, items:), effect.none())
+    ItemsLoaded(result) -> #(Model(items: async.from_result(result)), effect.none())
     Save(item) -> #(model, effect.from(fn(_dispatch) { save_item(item) }))
   }
 }
 
 fn view(model: Model) -> Element(Msg) {
-  html.ul(
-    [],
-    list.map(model.items, fn(item) {
-      html.li([event.on_click(Save(item))], [html.text(item)])
-    }),
+  async.view(
+    model.items,
+    not_asked: element.none,
+    loading: fn() { html.text("Loading…") },
+    failed: html.text,
+    ready: fn(items, _refreshing) {
+      html.ul(
+        [],
+        list.map(items, fn(item) {
+          html.li([event.on_click(Save(item))], [html.text(item)])
+        }),
+      )
+    },
   )
 }
 
@@ -55,14 +64,17 @@ pub fn main() {
 }
 
 // The app's own database calls.
-fn load_items() -> List(String) {
-  ["first", "second"]
+fn load_items() -> Result(List(String), String) {
+  Ok(["first", "second"])
 }
 
 fn save_item(_item: String) -> Nil {
   Nil
 }
 ```
+
+`brazier/async` holds what the page shows until the effect has answered: see
+[LOADING.md](LOADING.md#work-the-server-takes-a-while-to-do).
 
 `brazier.simple` has no effects: its `update` is also compiled to JavaScript
 and runs in the browser. Use `application` as soon as an update needs

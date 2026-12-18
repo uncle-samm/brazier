@@ -20,6 +20,7 @@ const SRC = fileURLToPath(new URL("../src/", import.meta.url));
 const WORK = mkdtempSync(join(tmpdir(), "brazier_ffi_harness_"));
 mkdirSync(join(WORK, "brazier_client"));
 copyFileSync(join(SRC, "brazier_client_ffi.mjs"), join(WORK, "brazier_client_ffi.mjs"));
+copyFileSync(join(SRC, "brazier_client", "connection.mjs"), join(WORK, "brazier_client", "connection.mjs"));
 copyFileSync(join(SRC, "brazier_client", "patch.mjs"), join(WORK, "brazier_client", "patch.mjs"));
 copyFileSync(join(SRC, "brazier_client", "stream.mjs"), join(WORK, "brazier_client", "stream.mjs"));
 
@@ -111,8 +112,10 @@ function advance(ms) {
 function pendingTimeouts() {
   return timers.filter((t) => !t.interval);
 }
+// The client names the function of its reconnect timer; its other timeouts
+// (the quiet period, a socket that does not open) run beside it.
 function reconnectTimers() {
-  return pendingTimeouts();
+  return timers.filter((t) => t.fn.name === "connect");
 }
 
 // --- fake WebSocket ---
@@ -130,7 +133,10 @@ class FakeWebSocket {
   }
   send(data) {
     if (this.readyState !== FakeWebSocket.OPEN) throw new Error("send on a socket that is not open");
-    this.sent.push({ at: clock.now, msg: JSON.parse(data) });
+    const msg = JSON.parse(data);
+    this.sent.push({ at: clock.now, msg });
+    // The server answers every heartbeat, unless a scenario took it away.
+    if (msg.type === "heartbeat" && !this.silent) this.deliver({ type: "heartbeat_ack" });
   }
   close(code, reason) {
     this.closed = { code, reason: reason || "" };
@@ -420,6 +426,10 @@ class FakeElement extends FakeNode {
   focus() {
     document.activeElement = this;
   }
+  dispatchEvent(event) {
+    dispatched.push({ target: this, type: event.type, bubbles: event.bubbles, detail: event.detail });
+    return true;
+  }
   scrollIntoView() {
     scrolls.push("#" + this.id + (this.hasAttribute("name") ? "[name=" + this.getAttribute("name") + "]" : ""));
   }
@@ -497,6 +507,17 @@ class FakeFormData {
 }
 globalThis.FormData = FakeFormData;
 globalThis.CSS = { escape: (s) => String(s).replace(/(["\\])/g, "\\$1") };
+
+globalThis.CustomEvent = class {
+  constructor(type, options = {}) {
+    this.type = type;
+    this.bubbles = options.bubbles === true;
+    this.detail = options.detail;
+  }
+};
+// The events the client dispatched, on an element or on window.
+let dispatched = [];
+Object.defineProperty(globalThis, "navigator", { configurable: true, writable: true, value: { onLine: true } });
 
 let root = null;
 let documentListeners = [];
@@ -649,6 +670,8 @@ function freshGlobals(options = {}) {
   itemRenders = 0;
   documentListeners = [];
   windowListeners = [];
+  dispatched = [];
+  globalThis.navigator.onLine = options.onLine !== false;
   historyLog.pushed = [];
   historyLog.replaced = [];
   historyLog.saves = [];
@@ -704,6 +727,7 @@ function freshGlobals(options = {}) {
     readyState: "complete",
     visibilityState: options.visibilityState ?? "visible",
     activeElement: null,
+    documentElement: new FakeElement("html"),
     // The script being evaluated: the bundle the server rendered, unless a
     // scenario loads it from another URL (scriptSrc) or from no script
     // (scriptSrc: null).
@@ -725,6 +749,10 @@ function freshGlobals(options = {}) {
     scrollY: 0,
     addEventListener(name, fn) {
       windowListeners.push({ name, fn });
+    },
+    dispatchEvent(event) {
+      dispatched.push({ target: "window", type: event.type, bubbles: event.bubbles, detail: event.detail });
+      return true;
     },
     scrollTo(x, y) {
       assert.ok(Number.isFinite(x) && Number.isFinite(y), "scrollTo(" + x + ", " + y + ")");
@@ -1129,7 +1157,7 @@ scenario("backoff resets only after a model_sync", async () => {
   sync(sockets[1], 0, { count: 0 });
   sockets[1].serverClose(1006);
   const delay = reconnectDelay();
-  assert.ok(delay >= 1000 && delay < 2000, `delay after a synced connection: ${delay}`);
+  assert.ok(delay >= 250 && delay <= 500, `delay after a synced connection: ${delay}`);
 });
 
 // --- heartbeats ---
@@ -1138,10 +1166,10 @@ scenario("heartbeats are never queued while the socket is not open", async () =>
   const s0 = sockets[0];
   s0.open();
   sync(s0, 0, { count: 0 });
-  advance(30000);
+  advance(15000);
   assert.deepEqual(s0.types(), ["join", "heartbeat"]);
   s0.readyState = FakeWebSocket.CLOSING;
-  advance(90000);
+  advance(15000);
   assert.deepEqual(s0.types(), ["join", "heartbeat"], "no heartbeat on a closing socket");
   s0.serverClose(1006);
   advance(reconnectDelay());
@@ -1149,7 +1177,7 @@ scenario("heartbeats are never queued while the socket is not open", async () =>
   s1.open();
   sync(s1, 0, { count: 0 });
   assert.deepEqual(s1.types(), ["join"], "no queued heartbeat burst after reconnect");
-  advance(30000);
+  advance(15000);
   assert.deepEqual(s1.types(), ["join", "heartbeat"]);
 });
 
@@ -2565,15 +2593,15 @@ scenario("a navigation's page refills a stream container from its store and remo
 // --- refused upgrades ---
 // A browser reports a refused upgrade (the middleware answering 403, a
 // disallowed origin) only as close 1006 without onopen. The client keeps
-// Phoenix's capped backoff, and from the third such close in a row logs an
+// trying with the quick backoff of a lost network, and from the third such close in a row logs an
 // error naming the likely causes.
-scenario("closes before the socket opens back off to 30s, warn, then log an error from the third in a row", async () => {
+scenario("closes before the socket opens back off to 5s, warn, then log an error from the third in a row", async () => {
   await loadRuntime();
   for (let i = 0; i < 7; i++) {
     sockets[i].serverClose(1006);
     const delay = reconnectDelay();
-    const base = Math.min(1000 * 2 ** i, 30000);
-    assert.ok(delay >= base && delay < base + 1000, `unopened close #${i + 1}: delay ${delay}`);
+    const whole = Math.min(500 * 2 ** i, 5000);
+    assert.ok(delay >= whole / 2 && delay <= whole, `unopened close #${i + 1}: delay ${delay}`);
     advance(delay);
   }
   assert.equal(sockets.length, 8, "every close schedules exactly one reconnect");
@@ -3851,6 +3879,547 @@ scenario("zero-clone renderedAttrs preserves details open, ignore_attributes, an
   assert.equal(itemDetails.hasAttribute("open"), true, "stream item <details open> preserved");
   assert.equal(itemSpan.getAttribute("data-state"), "expanded", "stream item ignore_attributes preserved");
   assert.equal(itemSpan.textContent, "two");
+});
+
+// --- connection state ---
+const html = (name) => document.documentElement.getAttribute(name);
+const connectionEvents = () => dispatched.filter((d) => d.type === "brazier:connection").map((d) => d.detail.state);
+const refusals = () => dispatched.filter((d) => d.type === "brazier:refused");
+const fireWindow = (type, props = {}) => {
+  for (const l of windowListeners.filter((l) => l.name === type)) l.fn({ type, ...props });
+};
+const showPage = (visibilityState) => {
+  document.visibilityState = visibilityState;
+  for (const l of documentListeners.filter((l) => l.name === "visibilitychange")) l.fn({ type: "visibilitychange" });
+};
+const connectionConfig = (changes) => ({
+  "data-brazier-connection-config": JSON.stringify({
+    quiet_ms: 700, reconnect_first_ms: 500, reconnect_max_ms: 5000, connect_timeout_ms: 10000, heartbeat_ms: 15000, heartbeat_timeout_ms: 8000, ...changes,
+  }),
+});
+async function connected(options = {}, model = { count: 0 }) {
+  const runtime = await loadRuntime(options);
+  sockets[0].open();
+  sync(sockets[0], 0, model);
+  return runtime;
+}
+
+scenario("invalid connection settings stop the page before it connects", async () => {
+  for (const raw of ["{oops", "[]", "null", '{"quiet_ms":700}']) {
+    const runtime = await loadModule({ rootAttributes: { "data-brazier-connection-config": raw } });
+    assert.throws(() => runtime.start(makeApp()), /parseConnectionConfig/, raw);
+    assert.equal(sockets.length, 0);
+  }
+  for (const change of [{ heartbeat_ms: 0 }, { quiet_ms: -1 }, { quiet_ms: 1.5 }, { reconnect_max_ms: 400 }, { other_ms: 1 }]) {
+    const runtime = await loadModule({ rootAttributes: connectionConfig(change) });
+    assert.throws(() => runtime.start(makeApp()), /parseConnectionConfig/, JSON.stringify(change));
+  }
+});
+
+scenario("a loss mended within the quiet period is never shown", async () => {
+  await connected();
+  assert.equal(html("data-brazier-connection"), "connected");
+  sockets[0].serverClose(1006);
+  assert.equal(html("data-brazier-connection"), "connected", "nothing shows at once");
+  advance(reconnectDelay());
+  sockets[1].open();
+  sync(sockets[1], 0, { count: 0 });
+  advance(5000);
+  assert.deepEqual(connectionEvents(), ["connecting", "connected"], "no event for the blip");
+  assert.equal(html("data-brazier-connection"), "connected");
+});
+
+scenario("a longer loss shows reconnecting or offline until a model_sync, not until the socket opens", async () => {
+  await connected();
+  sockets[0].serverClose(1001);
+  advance(699);
+  assert.equal(html("data-brazier-connection"), "connected");
+  advance(1);
+  assert.equal(html("data-brazier-connection"), "reconnecting");
+  navigator.onLine = false;
+  fireWindow("offline");
+  assert.equal(html("data-brazier-connection"), "offline");
+  navigator.onLine = true;
+  fireWindow("online");
+  assert.equal(html("data-brazier-connection"), "reconnecting");
+  const s = sockets.at(-1);
+  s.open();
+  assert.equal(html("data-brazier-connection"), "reconnecting", "an open socket is not a usable page");
+  assert.deepEqual(window.brazierClient.connection(), { state: "reconnecting", pending: 0, navigating: false });
+  sync(s, 0, { count: 0 });
+  assert.equal(html("data-brazier-connection"), "connected");
+  assert.deepEqual(connectionEvents(), ["connecting", "connected", "reconnecting", "offline", "reconnecting", "connected"]);
+});
+
+scenario("failed tries do not restart the quiet period, and a first connection that fails shows too", async () => {
+  await loadRuntime({ rootAttributes: connectionConfig({ quiet_ms: 2000, reconnect_first_ms: 100, reconnect_max_ms: 100 }) });
+  assert.equal(html("data-brazier-connection"), "connecting");
+  const start = clock.now;
+  while (clock.now - start < 1900) {
+    if (reconnectTimers().length === 0) sockets.at(-1).serverClose(1006);
+    advance(50);
+  }
+  assert.equal(html("data-brazier-connection"), "connecting");
+  advance(150);
+  assert.equal(html("data-brazier-connection"), "reconnecting");
+});
+
+scenario("a page the server refused for good shows error, with no timer and no mark left", async () => {
+  await connected({ view: counterView, storage: brokenStorage });
+  fire(el('[data-brazier-on-click="0.0"]'), "click");
+  assert.equal(html("data-brazier-pending"), "1");
+  sockets[0].serverClose(4403);
+  assert.equal(html("data-brazier-connection"), "error");
+  assert.equal(html("data-brazier-pending"), null);
+  assert.equal(el('[data-brazier-on-click="0.0"]').hasAttribute("data-brazier-loading"), false);
+  assert.equal(timers.length, 0);
+  fire(el('[data-brazier-on-click="0.0"]'), "click");
+  assert.equal(el('[data-brazier-on-click="0.0"]').hasAttribute("data-brazier-loading"), false, "nothing will answer, so nothing loads");
+  window.brazierClient.reconnect();
+  assert.equal(sockets.length, 1, "reconnect does not revive it");
+  assert.equal(errorsMatching("reconnect ignored").length, 1);
+});
+
+scenario("a socket that stops answering is replaced without waiting for its close", async () => {
+  await connected();
+  const s = sockets[0];
+  s.silent = true;
+  advance(15000);
+  assert.equal(s.types().at(-1), "heartbeat");
+  advance(7999);
+  assert.equal(s.closed, undefined);
+  advance(1);
+  assert.equal(s.closed.code, 4000);
+  assert.equal(logsMatching("warn", "Giving up on the WebSocket: no answer to a heartbeat within 8000ms").length, 1);
+  const delay = reconnectDelay();
+  assert.ok(delay <= 500, "a dead network is retried quickly");
+  // What the dead socket still says is ignored.
+  s.onclose({ code: 1006, reason: "" });
+  s.deliver({ type: "patch", ops: [], version: 9, ack_clock: 0, streams: [] });
+  assert.equal(reconnectTimers().length, 1);
+  assert.equal(errorsMatching("").length, 0);
+});
+
+scenario("any frame answers a heartbeat, and a slow first model is not mistaken for a dead socket", async () => {
+  await connected();
+  const s = sockets[0];
+  s.silent = true;
+  advance(15000);
+  patch(s, 1, [{ op: "replace", path: "/count", value: 1 }]);
+  advance(14999);
+  assert.equal(s.closed, undefined);
+
+  await loadRuntime();
+  const slow = sockets[0];
+  slow.silent = true;
+  slow.open();
+  advance(15000 + 29999);
+  assert.equal(slow.closed, undefined, "before the first model_sync a heartbeat waits 30s");
+  advance(1);
+  assert.equal(slow.closed.code, 4000);
+});
+
+scenario("a socket that does not open in time is replaced", async () => {
+  await loadRuntime();
+  advance(9999);
+  assert.equal(sockets[0].closed, undefined);
+  advance(1);
+  assert.equal(sockets[0].closed.code, 4000);
+  advance(reconnectDelay());
+  assert.equal(sockets.length, 2);
+  sockets[1].open();
+  sync(sockets[1], 0, { count: 0 });
+  advance(20000);
+  assert.equal(sockets[1].closed, undefined, "an open socket has no such deadline");
+});
+
+scenario("a socket whose close nobody answers is given up too", async () => {
+  await connected();
+  const s = sockets[0];
+  s.readyState = FakeWebSocket.CLOSING;
+  advance(15000 + 7999);
+  assert.equal(reconnectTimers().length, 0);
+  advance(1);
+  assert.equal(logsMatching("warn", "Giving up on the WebSocket: still closing after 8000ms").length, 1);
+  assert.equal(reconnectTimers().length, 1);
+  advance(reconnectDelay());
+  assert.equal(sockets.length, 2);
+  sockets[1].open();
+  sync(sockets[1], 0, { count: 0 });
+  // Its close event, when the browser has waited long enough, changes nothing.
+  s.onclose({ code: 1006, reason: "" });
+  assert.equal(reconnectTimers().length, 0);
+  assert.equal(document.documentElement.getAttribute("data-brazier-connection"), "connected");
+});
+
+scenario("a page that is seen again or comes online tries at once, or asks for a sign of life", async () => {
+  await connected();
+  showPage("hidden");
+  sockets[0].serverClose(1006);
+  assert.ok(reconnectDelay() >= 1000, "a hidden tab is not in a hurry");
+  showPage("visible");
+  assert.equal(sockets.length, 2, "seen again: now");
+  assert.equal(reconnectTimers().length, 0, "and only once");
+  sockets[1].open();
+  sync(sockets[1], 0, { count: 0 });
+  fireWindow("focus");
+  assert.deepEqual(sockets[1].types(), ["join"], "heard from just now");
+  advance(6000);
+  fireWindow("focus");
+  fireWindow("focus");
+  assert.deepEqual(sockets[1].types(), ["join", "heartbeat"]);
+  sockets[1].serverClose(4503);
+  fireWindow("online");
+  assert.equal(sockets.length, 3);
+  sockets[2].open();
+  sync(sockets[2], 0, { count: 0 });
+  fireWindow("pageshow", { persisted: false });
+  assert.equal(sockets.length, 3);
+  fireWindow("pageshow", { persisted: true });
+  assert.equal(sockets.length, 4, "a page from the back-forward cache joins again");
+  assert.equal(sockets[2].closed.code, 4000);
+});
+
+scenario("an event on a socket that has been silent asks for a sign of life", async () => {
+  await connected({ view: counterView });
+  const s = sockets[0];
+  s.silent = true;
+  advance(6000);
+  fire(el('[data-brazier-on-click="0.0"]'), "click");
+  assert.deepEqual(s.types(), ["join", "event", "heartbeat"]);
+  advance(8000);
+  assert.equal(s.closed.code, 4000, "found dead 8s after the click");
+});
+
+// --- in flight ---
+// Two buttons and a form, each with what a mark can change.
+const loadingView = (model) => ({
+  html:
+    `<p>${model.count}</p>` +
+    `<button id="save" data-brazier-on-click="0" data-brazier-disable-while-loading="" data-brazier-loading-text="Saving…" aria-busy="false"><b>Save</b> ${model.count}</button>` +
+    `<div data-brazier-online-only=""><button id="del" data-brazier-on-click="1">Delete</button></div>` +
+    `<form id="f" data-brazier-on-submit="2"><input name="q"><button id="send" data-brazier-disable-while-loading="">Send</button></form>` +
+    `<input id="t" data-brazier-on-input="3"><button id="local" data-brazier-on-click="4">Local</button><a id="go" href="/b">b</a>`,
+  handlers: [
+    { name: "click", id: "0", decode: () => ok({ save: true }) },
+    { name: "click", id: "1", decode: () => ok({ del: true }) },
+    { name: "submit", id: "2", prevent: true, decode: () => ok({ form: true }) },
+    { name: "input", id: "3", decode: () => ok({ typed: true }) },
+    { name: "click", id: "4", decode: () => ok({ local: true }) },
+  ],
+});
+const loading = (selector) => el(selector).getAttribute("data-brazier-loading");
+
+scenario("an element loads from its event until the frame that acknowledges that event is rendered", async () => {
+  await connected({ view: loadingView });
+  const s = sockets[0];
+  fire(el("#save"), "click");
+  fire(el("#del"), "click");
+  assert.equal(loading("#save"), "click");
+  assert.equal(el("#save").getAttribute("aria-busy"), "true");
+  assert.equal(el("#save").getAttribute("aria-disabled"), "true");
+  assert.equal(el("#del").getAttribute("aria-busy"), "true");
+  assert.equal(el("#del").hasAttribute("aria-disabled"), false, "only where it was asked for");
+  assert.equal(html("data-brazier-pending"), "2");
+  // Other people's changes and unrelated frames end nothing.
+  patch(s, 1, [{ op: "replace", path: "/count", value: 1 }], 0);
+  assert.equal(loading("#save"), "click", "a render without the ack keeps the mark");
+  assert.equal(el("#save").getAttribute("aria-busy"), "true");
+  // The ack arrives with a change: it counts once it is on the page.
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 2 }], version: 2, ack_clock: 1, streams: [] });
+  assert.equal(loading("#save"), "click", "received, not rendered");
+  flushRaf();
+  assert.equal(el("p").textContent, "2");
+  assert.equal(loading("#save"), null);
+  assert.equal(el("#save").getAttribute("aria-busy"), "false", "the view's own value is back");
+  assert.equal(el("#save").hasAttribute("aria-disabled"), false);
+  assert.equal(loading("#del"), "click", "the other event has no answer yet");
+  patch(s, 2, [], 2);
+  assert.equal(loading("#del"), null, "an ack without a change is an answer");
+  assert.equal(html("data-brazier-pending"), null);
+});
+
+scenario("typing and local messages do not mark; a submit marks its form and button; a second one is refused", async () => {
+  await connected({ view: loadingView });
+  const s = sockets[0];
+  fire(el("#t"), "input");
+  fire(el("#local"), "click");
+  assert.equal(loading("#t"), null);
+  assert.equal(loading("#local"), null);
+  assert.equal(html("data-brazier-pending"), "1", "typing is pending all the same");
+  fire(el("#f"), "submit", { submitter: el("#send") });
+  assert.equal(loading("#f"), "submit");
+  assert.equal(loading("#send"), "submit");
+  const again = fire(el("#f"), "submit", { submitter: el("#send") });
+  assert.equal(again.defaultPrevented, true);
+  assert.deepEqual(s.msgs(), [{ typed: true }, { form: true }], "the second submit is not sent");
+  patch(s, 0, [], 2);
+  fire(el("#f"), "submit", { submitter: el("#send") });
+  assert.equal(s.msgs().length, 3, "answered: it can be sent again");
+});
+
+scenario("two events of one element keep it loading until the second is answered", async () => {
+  await connected({ view: counterView });
+  const button = el('[data-brazier-on-click="0.0"]');
+  fire(button, "click");
+  fire(button, "click");
+  patch(sockets[0], 0, [], 1);
+  assert.equal(button.getAttribute("data-brazier-loading"), "click");
+  patch(sockets[0], 0, [], 2);
+  assert.equal(button.hasAttribute("data-brazier-loading"), false);
+});
+
+scenario("loading_text shows after a moment, survives renders and gives the view's children back", async () => {
+  await connected({ view: loadingView });
+  const s = sockets[0];
+  const save = el("#save");
+  const bold = save.querySelector("b");
+  fire(save, "click");
+  advance(100);
+  patch(s, 0, [], 1);
+  advance(1000);
+  assert.equal(save.textContent, "Save 0", "a quick answer never flashes the text");
+  fire(save, "click");
+  advance(150);
+  assert.equal(save.textContent, "Saving…");
+  patch(s, 1, [{ op: "replace", path: "/count", value: 7 }], 1);
+  assert.equal(save.textContent, "Saving…", "an unrelated render");
+  patch(s, 1, [], 2);
+  assert.equal(save.textContent, "Save 7", "with what was rendered meanwhile");
+  assert.equal(save.querySelector("b"), bold, "the same nodes");
+});
+
+scenario("a hook does not see the loading marks of its element", async () => {
+  const calls = [];
+  const view = (model) => ({
+    html: `<button id="h" data-brazier-hook="H" data-brazier-on-click="0" title="${model.count}">x</button>`,
+    handlers: [{ name: "click", id: "0", decode: () => ok({}) }],
+  });
+  const runtime = await loadModule({ view });
+  window.brazierHooks = [["H", { update: (node) => calls.push(node.getAttribute("title") + ":" + node.hasAttribute("aria-busy")) }]];
+  runtime.start(makeApp({ view }));
+  sockets[0].open();
+  sync(sockets[0], 0, { count: 0 });
+  fire(el("#h"), "click");
+  patch(sockets[0], 1, [{ op: "replace", path: "/count", value: 1 }], 0);
+  patch(sockets[0], 2, [{ op: "replace", path: "/other", value: 1 }].map((o) => ({ ...o, op: "add" })), 1);
+  assert.deepEqual(calls, ["1:false"], "one update, for the title");
+});
+
+scenario("what was sent on a lost socket loads until the next model; what waits loads until its own ack", async () => {
+  await connected({ view: loadingView });
+  fire(el("#save"), "click");
+  sockets[0].serverClose(1006);
+  fire(el("#f"), "submit", { submitter: el("#send") });
+  assert.equal(html("data-brazier-pending"), "2");
+  advance(reconnectDelay());
+  sockets[1].open();
+  assert.equal(loading("#save"), "click", "its outcome is not known before the model");
+  sync(sockets[1], 0, { count: 1 });
+  assert.equal(loading("#save"), null);
+  assert.equal(loading("#f"), "submit");
+  assert.deepEqual(sockets[1].msgs(), [{ form: true }], "only what was never sent is sent");
+  patch(sockets[1], 0, [], 2);
+  assert.equal(loading("#f"), null);
+  assert.equal(html("data-brazier-pending"), null);
+});
+
+scenario("an event the server refused without an ack stops loading with the resync", async () => {
+  for (const reason of ["Rate limited", "Invalid message", "Invalid event ops"]) {
+    await connected({ view: loadingView });
+    const s = sockets[0];
+    fire(el("#save"), "click");
+    s.deliver({ type: "error", reason });
+    assert.equal(s.types().at(-1), "request_sync", reason);
+    fire(el("#f"), "submit", { submitter: el("#send") });
+    sync(s, 0, { count: 0 }, 0);
+    assert.equal(loading("#save"), null, "settled by the model that answers the request");
+    assert.equal(loading("#f"), "submit", "written after the request, so not settled by it");
+    patch(s, 0, [], 2);
+    assert.equal(loading("#f"), null);
+  }
+});
+
+scenario("a simple app's refused event gives its prediction back with the resync", async () => {
+  const view = (model) => ({ html: `<button id="b" data-brazier-on-click="0">${model.count}</button>`, handlers: [{ name: "click", id: "0", decode: () => ok({}) }] });
+  await connected({ view, simple: true, update: (m) => ({ count: m.count + 1 }) });
+  fire(el("#b"), "click");
+  assert.equal(el("#b").textContent, "1");
+  sockets[0].deliver({ type: "error", reason: "Rate limited" });
+  sync(sockets[0], 0, { count: 0 }, 0);
+  assert.equal(el("#b").textContent, "0");
+  assert.equal(loading("#b"), null);
+});
+
+scenario("when the client gives up on the model, nothing is left loading", async () => {
+  await connected({ view: loadingView });
+  fire(el("#save"), "click");
+  for (let i = 0; i < 4; i++) sync(sockets[0], 1, { bad: true }, 0);
+  assert.equal(html("data-brazier-connection"), "error");
+  assert.equal(loading("#save"), null);
+  assert.equal(html("data-brazier-pending"), null);
+});
+
+scenario("an event from before hydration marks its element until the server answered the replay", async () => {
+  const ssr = loadingView({ count: 0 }).html;
+  await loadRuntime({ view: loadingView, ssr });
+  fire(el("#save"), "click");
+  fire(el("#local"), "click");
+  assert.equal(loading("#save"), "click");
+  assert.equal(html("data-brazier-pending"), "2");
+  assert.equal(fire(el("#save"), "click").defaultPrevented, true, "a second click is refused already");
+  sockets[0].open();
+  sync(sockets[0], 0, { count: 0 });
+  assert.deepEqual(sockets[0].msgs(), [{ save: true }]);
+  assert.equal(loading("#save"), "click");
+  assert.equal(loading("#local"), null, "it was local");
+  patch(sockets[0], 0, [], 1);
+  assert.equal(loading("#save"), null);
+  assert.equal(html("data-brazier-pending"), null);
+});
+
+// --- online-only ---
+scenario("an online-only event is refused while the page shows a lost connection; others wait", async () => {
+  await connected({ view: loadingView });
+  sockets[0].serverClose(1006);
+  advance(700);
+  const refused = fire(el("#del"), "click");
+  assert.equal(refused.defaultPrevented, true);
+  assert.equal(loading("#del"), null);
+  assert.deepEqual(refusals().map((r) => [r.target.id, r.bubbles, r.detail]), [["del", true, { event: "click", connection: "reconnecting" }]]);
+  fire(el("#save"), "click");
+  const s = sockets.at(-1);
+  s.open();
+  sync(s, 0, { count: 0 });
+  assert.deepEqual(s.msgs(), [{ save: true }]);
+  fire(el("#del"), "click");
+  assert.equal(s.msgs().length, 2, "connected again: sent");
+});
+
+scenario("online-only elements say they are disabled while the page shows a lost connection", async () => {
+  // #both is online-only and disabled while it loads; #off is disabled by
+  // the view; the model's count decides whether #late is there.
+  const view = (model) => ({
+    html:
+      `<button id="both" data-brazier-online-only="" data-brazier-disable-while-loading="" data-brazier-on-click="0">x</button>` +
+      `<button id="off" data-brazier-online-only="" aria-disabled="false">y</button><button id="plain">z</button>` +
+      (model.count > 0 ? `<button id="late" data-brazier-online-only="">w</button>` : ""),
+    handlers: [{ name: "click", id: "0", decode: () => ok({ both: true }) }],
+  });
+  const disabled = () => ["#both", "#off", "#plain"].map((id) => el(id).getAttribute("aria-disabled"));
+  await connected({ view });
+  assert.deepEqual(disabled(), [null, "false", null]);
+  sockets[0].serverClose(1006);
+  fire(el("#both"), "click");
+  assert.deepEqual(disabled(), ["true", "false", null], "only the one that loads, within the quiet period");
+  advance(700);
+  assert.equal(loading("#both"), null, "its event is refused");
+  assert.deepEqual(disabled(), ["true", "true", null], "and it stays disabled");
+  const s = sockets.at(-1);
+  s.open();
+  sync(s, 1, { count: 1 });
+  assert.deepEqual(disabled(), [null, "false", null], "the view's own values are back");
+  assert.equal(el("#late").getAttribute("aria-disabled"), null);
+  s.serverClose(1006);
+  advance(700);
+  assert.equal(el("#late").getAttribute("aria-disabled"), "true");
+});
+
+scenario("an online-only event in the quiet period is sent if the connection returns in time, else never", async () => {
+  await connected({ view: loadingView });
+  sockets[0].serverClose(1006);
+  fire(el("#del"), "click");
+  assert.equal(loading("#del"), "click");
+  advance(reconnectDelay());
+  sockets[1].open();
+  sync(sockets[1], 0, { count: 0 });
+  assert.deepEqual(sockets[1].msgs(), [{ del: true }]);
+  patch(sockets[1], 0, [], 1);
+
+  sockets[1].serverClose(1006);
+  fire(el("#del"), "click");
+  fire(el("#save"), "click");
+  advance(700);
+  assert.equal(loading("#del"), null);
+  assert.equal(loading("#save"), "click");
+  assert.equal(refusals().length, 1);
+  const s = sockets.at(-1);
+  s.open();
+  sync(s, 0, { count: 0 });
+  assert.deepEqual(s.msgs(), [{ save: true }], "the delete is not sent late");
+});
+
+scenario("a simple app takes back the prediction of an online-only event it did not send", async () => {
+  const view = (model) => ({
+    html: `<button id="b" data-brazier-online-only="" data-brazier-on-click="0">${model.count}</button>`,
+    handlers: [{ name: "click", id: "0", decode: () => ok({}) }],
+  });
+  await connected({ view, simple: true, update: (m) => ({ count: m.count + 1 }) }, { count: 5 });
+  sockets[0].serverClose(1006);
+  fire(el("#b"), "click");
+  assert.equal(el("#b").textContent, "6");
+  advance(700);
+  assert.equal(el("#b").textContent, "5");
+  assert.equal(refusals().length, 1);
+});
+
+scenario("online-only events from before hydration are dropped once the first connection is away too long", async () => {
+  await loadRuntime({ view: loadingView, ssr: loadingView({ count: 0 }).html });
+  fire(el("#del"), "click");
+  fire(el("#save"), "click");
+  sockets[0].serverClose(1006);
+  advance(700);
+  assert.equal(refusals().length, 1);
+  assert.equal(loading("#del"), null);
+  const s = sockets.at(-1);
+  s.open();
+  sync(s, 0, { count: 0 });
+  assert.deepEqual(s.msgs(), [{ save: true }]);
+});
+
+// --- navigating ---
+scenario("html says navigating, and the link loads, until the new page is rendered", async () => {
+  await connected({ view: loadingView });
+  const s = sockets[0];
+  fire(el("#go"), "click");
+  assert.equal(html("data-brazier-navigating"), "");
+  assert.equal(loading("#go"), "navigate");
+  assert.equal(window.brazierClient.connection().navigating, true);
+  patch(s, 1, [{ op: "replace", path: "/count", value: 1 }], 0);
+  assert.equal(html("data-brazier-navigating"), "", "a render of the old page");
+  s.deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 2 }], version: 2, ack_clock: 1, streams: [] });
+  assert.equal(html("data-brazier-navigating"), "", "received, not rendered");
+  flushRaf();
+  assert.equal(html("data-brazier-navigating"), null);
+  assert.equal(loading("#go"), null);
+  // Lost with the socket: the join renders the new URL.
+  popTo("/c");
+  assert.equal(html("data-brazier-navigating"), "");
+  s.serverClose(1006);
+  advance(reconnectDelay());
+  sockets[1].open();
+  assert.equal(html("data-brazier-navigating"), "");
+  sync(sockets[1], 0, { count: 3 });
+  assert.equal(html("data-brazier-navigating"), null);
+});
+
+scenario("a rate-limited navigation is sent again, one refused for its path is not", async () => {
+  await connected({ view: loadingView });
+  const s = sockets[0];
+  fire(el("#go"), "click");
+  s.deliver({ type: "error", reason: "Rate limited" });
+  sync(s, 0, { count: 0 }, 0);
+  assert.deepEqual(s.sent.filter((m) => m.msg.type === "navigate").map((m) => [m.msg.path, m.msg.clock]), [["/b", 1], ["/b", 2]]);
+  assert.equal(html("data-brazier-navigating"), "");
+  patch(s, 1, [{ op: "replace", path: "/count", value: 1 }], 2);
+  assert.equal(html("data-brazier-navigating"), null);
+
+  popTo("/bad");
+  s.deliver({ type: "error", reason: "Invalid page path" });
+  sync(s, 1, { count: 1 }, 2);
+  assert.equal(s.types().filter((t) => t === "navigate").length, 3);
+  assert.equal(html("data-brazier-navigating"), null);
+  assert.equal(errorsMatching("refused the navigation to /bad").length, 1);
 });
 
 let failures = 0;

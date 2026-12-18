@@ -27,6 +27,7 @@ import brazier/attribute
 import brazier/bench/measure.{check, string_of}
 import brazier/bench/report.{type Metric}
 import brazier/bench/stream_bench
+import brazier/connection
 import brazier/effect
 import brazier/element.{type Element}
 import brazier/event
@@ -507,6 +508,7 @@ fn ssr_scenario(page: #(Int, Int)) -> Result(List(Metric), String) {
       secret_key: "bench-secret-key-that-is-long-enough-for-hmac",
       head_html: None,
       dev_mode: False,
+      connection: connection.default_config(),
       recovery_encoder: None,
       stream_limits: stream_window.default_limits(),
       stream_names: [],
@@ -588,6 +590,7 @@ fn ssr_stream_scenario() -> Result(List(Metric), String) {
       secret_key: "bench-secret-key-that-is-long-enough-for-hmac",
       head_html: None,
       dev_mode: False,
+      connection: connection.default_config(),
       recovery_encoder: None,
       stream_limits: stream_window.default_limits(),
       stream_names: [stream_bench.stream_name],

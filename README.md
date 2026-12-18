@@ -96,6 +96,10 @@ signed token, so open tabs lose their session.
   `brazier.full_application` (private server state, `sync` and a Local layer).
 - `brazier.with_router(parse:, on_change:)` routes by URL; see
   [Routing](docs/ROUTING.md).
+- `brazier/async` for a value that arrives later, and
+  `attribute.disable_while_loading`, `attribute.loading_text` and
+  `attribute.online_only` for buttons; the client shows every wait and lost
+  connection on the page by itself. See [Loading](docs/LOADING.md).
 - `brazier/api.routes`, `api.json_value`, `api.read_text` and `api.read_form`
   for API routes.
 - `brazier/auth.session_routes`, `auth.protect_ws` (or `auth.allow_guests_ws`)
@@ -131,6 +135,7 @@ All of them must pass before a change is done.
 - [Getting Started](docs/GETTING_STARTED.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Routing](docs/ROUTING.md)
+- [Loading, waiting and reconnecting](docs/LOADING.md)
 - [Security](docs/SECURITY.md)
 - [Deployment](docs/DEPLOYMENT.md)
 - [Testing](docs/TESTING.md)

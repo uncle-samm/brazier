@@ -37,8 +37,8 @@ import gleam/string
 /// The Brazier modules client code may use. Everything else in `brazier` and
 /// `brazier/*` runs only on the server.
 pub const client_modules = [
-  "brazier/attribute", "brazier/element", "brazier/event", "brazier/html",
-  "brazier/local", "brazier/log", "brazier/notification",
+  "brazier/async", "brazier/attribute", "brazier/element", "brazier/event",
+  "brazier/html", "brazier/local", "brazier/log", "brazier/notification",
   "brazier/presence/sync", "brazier/svg", "brazier/web_push/device",
 ]
 

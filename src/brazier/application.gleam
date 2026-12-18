@@ -39,6 +39,7 @@
 /// `rest_for_one` supervision.
 import brazier/cluster
 import brazier/config as brazier_config
+import brazier/connection
 import brazier/effect.{type Effect}
 import brazier/element.{type Element}
 import brazier/error
@@ -127,6 +128,8 @@ pub type AppConfig(state, msg) {
     ws_auth: Option(fn(Request(Connection)) -> Result(Nil, String)),
     /// Enable framework-owned client tracing.
     dev_mode: Bool,
+    /// How the browser keeps its connection (`brazier.connection`).
+    connection: connection.Config,
     /// PubSub configuration (partitions, pool size, limits).
     pubsub: pubsub.PubSubConfig,
     /// Cluster membership, when the node joins a cluster.
@@ -826,6 +829,7 @@ fn transport_config(
       secret_key: config.secret_key,
       head_html: config.head_html,
       dev_mode: config.dev_mode,
+      connection: config.connection,
       recovery_encoder: case config.restore_model {
         Some(_) -> Some(config.encode_model)
         None -> None

@@ -14,6 +14,8 @@
 /// - an enum (variants without fields): the lowercased variant name.
 /// - a union (anything else): `{"tag": "Variant", "arg0": .., "arg1": ..}`.
 ///   Unknown tags are rejected.
+/// - `brazier/async.Async(value, error)`: as a union
+///   (`brazier/internal/async_wire`).
 ///
 /// Message mode: a type in `Codecs.sent` is one whose values only the
 /// client's own code builds (a Msg type, or a type only Msg variants carry).
@@ -73,10 +75,18 @@ pub const dynamic_module = "brazier_dynamic"
 /// decoder helpers call.
 pub const wire = "brazier_wire"
 
+/// The alias of `brazier/async`, for type annotations.
+pub const async_module = "brazier_async"
+
+/// The alias of `brazier/internal/async_wire`, the codec of `Async`.
+pub const async_wire = "brazier_async_wire"
+
 /// The standard imports generated modules may use. `gleam_code.render` drops
 /// the ones a module does not reference.
 pub fn std_imports() -> List(Import) {
   [
+    Import("brazier/async", Some(async_module)),
+    Import("brazier/internal/async_wire", Some(async_wire)),
     Import("brazier/internal/wire_decode", Some(wire)),
     Import("gleam/dict", Some(dict_module)),
     Import("gleam/dynamic", Some(dynamic_module)),
@@ -143,6 +153,11 @@ pub fn type_expr(type_: FieldType) -> Result(TypeExpr, String) {
     }
     field_type.TupleType(elements) ->
       list.try_map(elements, type_expr) |> result.map(gleam_code.TTuple)
+    field_type.AsyncType(value:, error:) -> {
+      use value <- result.try(type_expr(value))
+      use error <- result.map(type_expr(error))
+      TNamed(Some(async_module), "Async", [value, error])
+    }
     field_type.NamedType(module, name) -> Ok(named_type(module, name))
     field_type.UnsupportedType(reason) -> Error(unsupported(reason))
   }
@@ -261,6 +276,11 @@ fn encode_at(
       )
       json_call("preprocessed_array", [ListExpr(encoded)])
     }
+    field_type.AsyncType(value: of, error:) -> {
+      use of_value <- result.try(encoder_fn(codecs, of, depth))
+      use of_error <- result.map(encoder_fn(codecs, error, depth))
+      async_wire_call("encode", [value, of_value, of_error])
+    }
     field_type.NamedType(module:, name:) -> {
       use Nil <- result.map(require_def(codecs, module, name))
       Call(Ref(None, helper_name(codecs, Encoder, module, name)), [Arg(value)])
@@ -359,6 +379,11 @@ fn decode_at(
     }
     field_type.TupleType(elements) ->
       tuple_decode(codecs, elements, value, depth)
+    field_type.AsyncType(value: of, error:) -> {
+      use value_decoder <- result.try(decoder_fn(codecs, of, depth))
+      use error_decoder <- result.map(decoder_fn(codecs, error, depth))
+      async_wire_call("decode", [value, value_decoder, error_decoder])
+    }
     field_type.UnsupportedType(reason) -> Error(unsupported(reason))
   }
 }
@@ -454,6 +479,11 @@ fn sequence(steps: List(#(String, Expr)), done: Expr) -> Expr {
 /// `brazier_wire.name(args..)`
 fn wire_call(name: String, args: List(Expr)) -> Expr {
   Call(Ref(Some(wire), name), list.map(args, Arg))
+}
+
+/// `brazier_async_wire.name(args..)`
+fn async_wire_call(name: String, args: List(Expr)) -> Expr {
+  Call(Ref(Some(async_wire), name), list.map(args, Arg))
 }
 
 /// `Error(brazier_wire.failure(expected, value))`

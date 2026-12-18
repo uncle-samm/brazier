@@ -19,6 +19,7 @@ Codex reads this file (`AGENTS.md`) for project-local guidance. There is no repo
 | `docs/WIRE_PROTOCOL.md` | WebSocket message types with JSON examples, handshake, close codes |
 | `docs/CONFORMANCE.md` | Canonical example apps and the framework contract each one covers |
 | `docs/EFFECTS.md` | Effects, timers, async patterns |
+| `docs/LOADING.md` | Loading, in-flight, navigation and connection states, `brazier/async`, online-only actions |
 | `docs/MIDDLEWARE.md` | HTTP middleware pipeline, scoping, built-ins |
 | `docs/STATE_MANAGEMENT.md` | Stores, PubSub, dynamic subscriptions, sessions |
 | `docs/STREAMS.md` | Streams: keyed lists the server sends once and does not keep, limits, hooks in items |

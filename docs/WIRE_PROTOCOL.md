@@ -117,9 +117,12 @@ server-visible event sends its own `event`.
 {"type": "event_batch", "events": [{"name": "click", ...}]}
 ```
 
-**heartbeat** -- Keep-alive, sent every 30s. The browser client never sends
-two within 500ms, writes it straight to the socket and never queues it, so a
-reconnect does not release a burst of heartbeats.
+**heartbeat** -- Keep-alive, sent every `heartbeat_ms` (15s, see
+[LOADING.md](LOADING.md#settings)), and at once when a page is looked at again,
+the network is back, or an event is sent, if the server has said nothing for
+5s. The browser client never sends two within 500ms, writes it straight to the
+socket and never queues it, so a reconnect does not release a burst of
+heartbeats.
 ```json
 {"type": "heartbeat"}
 ```
@@ -424,9 +427,18 @@ follows.
   middleware that admits the page's `GET` but refuses its live connection
   therefore gets 3 loads, then the error state, never a reconnect loop.
 - **Any other close** (including 1001, 1008, 1009, 1011, 1013, 4500 to
-  4599, and any other 4xxx code, which the client does not know): reconnect
-  after `min(1s * 2^attempts, 30s)` plus up to 1s of random
-  jitter. `attempts` resets only after a `model_sync` is applied. A server
+  4599, and any other 4xxx code, which the client does not know): reconnect.
+  `attempts` resets only after a `model_sync` is applied. How long the client
+  waits depends on what was lost:
+  - **The network or the server went away** (1000, 1001, 1005, 1006, 1012) in
+    a tab that is visible: between half and all of
+    `min(reconnect_first_ms * 2^attempts, reconnect_max_ms)`, so 250 to 500 ms
+    at first and 2.5 to 5 s at most.
+  - **The server answered and refused** (every other code), or the tab is
+    hidden: `min(1s * 2^attempts, 30s)` plus up to 1s of random jitter.
+
+  A tab that becomes visible, a browser that comes online and a page restored
+  from the back-forward cache try at once. A server
   that keeps refusing (4503 while a store is down, 1011 for an `init` that
   crashes) or that accepts and drops sockets is therefore tried at most once
   every 31 seconds per tab. 1001 is a server that is shutting down: the
@@ -440,6 +452,18 @@ follows.
   read. The first two such closes in a row are warnings;
   from the third the client logs an error that names these causes. A socket
   that opens resets the count.
+- **A connection that does not answer**: a socket that has not opened within
+  `connect_timeout_ms` (10s), or a `heartbeat` with no message from the server
+  within `heartbeat_timeout_ms` (8s; 30s before the first `model_sync`, since
+  `init` may be slow), is given up. So is a socket that is still closing
+  `heartbeat_timeout_ms` after a heartbeat was due. The client closes it with 4000 and
+  reconnects as after 1006, without waiting for the close handshake.
+- **What the page shows**: the connection state, the events waiting for an
+  answer and the elements they came from are attributes on the page
+  ([LOADING.md](LOADING.md)). An event waits until `ack_clock` covers its
+  `clock`. An event written to a connection that was lost is not sent again:
+  the next connection's `model_sync` is its outcome. Events on an
+  `online_only` element are not sent at all once the page shows the loss.
 - A `reload` message (dev mode) reloads the page at once, without the guard:
   the server sends it once per rebuild, never in answer to a join.
 - **Outbound pacing**: every message except `heartbeat` passes through one
@@ -453,7 +477,11 @@ follows.
   batches of at most 40, sent in order.
 - **`Rate limited` and `Batch too large`** errors are logged and followed by
   `request_sync`, since the rejected message may have carried state the
-  client already applied optimistically. Other `error` reasons are logged.
+  client already applied optimistically. So are `Invalid message`,
+  `Invalid event ops` and `Invalid page path`: the server acknowledges none
+  of these, and the `model_sync` that answers ends the wait of the events
+  sent before it. A navigation refused by the rate limit is sent again. Other
+  `error` reasons are logged.
 - Unknown server message types are logged as errors.
 - **Streams**: every `patch` and `model_sync` must carry a `streams` array
   (empty when no stream changed). The client applies it to its stream

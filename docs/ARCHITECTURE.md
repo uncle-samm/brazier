@@ -172,6 +172,9 @@ secret key.
 It owns the WebSocket, event delegation and DOM morphing.
 `brazier_client/patch.mjs` holds the JSON Patch, version classification,
 send budget and reconnect backoff, mirroring `patch.gleam`.
+`brazier_client/connection.mjs` holds the rules of the connection's lifecycle:
+its settings (`brazier/connection`), the quick reconnect and the state the page
+shows.
 
 The app's own code reaches the runtime through the generated entry module
 `brazier_app_entry` (`build/client_entry.gleam`). The runtime checks these
@@ -196,8 +199,16 @@ a `model_sync`, not JSON text), `init_local`, `render`, `lookup_handler`,
 - **Before hydration** there is no handler table. Events on marked elements
   are queued with a snapshot of their fields and replayed after the first
   `model_sync`.
-- **Connection.** Heartbeats every 30 s, a client send budget, reconnect
-  with exponential backoff and jitter. Close codes 4400 to 4499 (an `init`
+- **Loading marks.** Every event and navigation with a clock is kept in
+  `inFlight` until `ack_clock` covers it. The elements it came from carry
+  `data-brazier-loading` and `aria-busy` for that time, and `<html>` the
+  count. The marks are lifted before every morph and put back after it, so the
+  morph compares the view's own markup ([LOADING.md](LOADING.md)).
+- **Connection.** The state on `<html>` (`data-brazier-connection`), shown
+  after a quiet period. Heartbeats every 15 s with a deadline for the answer, a
+  client send budget, reconnect with exponential backoff and jitter: quick
+  after a lost network or server, slow after a refusal and in a hidden tab.
+  Close codes 4400 to 4499 (an `init`
   refusal with a client error, 4401 for a revoked session, 4499 for a page
   from another build) stop reconnecting and reload the page, at most 3 times
   per tab within 60 s (counted in `sessionStorage`); after that the page
@@ -466,6 +477,8 @@ drain under one node-local `global:trans` lock, so an app is stopped once.
 | `router` | `segments`, `query`, `push`, `replace`, `redirect` |
 | `patch` | JSON Patch diff and apply (Erlang FFI) |
 | `api` | Typed handlers for `brazier.api_routes` |
+| `async` | `Async(value, error)`, a value that arrives later; runs in the browser too ([LOADING.md](LOADING.md)) |
+| `connection` | The settings of the browser's connection (`brazier.connection`) |
 | `middleware` | HTTP middleware pipeline ([MIDDLEWARE.md](MIDDLEWARE.md)) |
 | `static` | Static files with traversal prevention; the path checks read bytes, never grapheme clusters ([SECURITY.md](SECURITY.md#static-files)) |
 | `cookie`, `session`, `auth` | Cookies, server-side sessions, login/logout and session-bound WebSockets |
@@ -482,6 +495,7 @@ drain under one node-local `global:trans` lock, so an app is stopped once.
 | `web_push`, `web_push/device` | Web Push from the app's own server: VAPID keys, payload encryption, the request for one subscription and what its answer means, and the routes for the device script and service worker (`priv/web_push`); `web_push/device` holds the subscribe buttons' attributes, and runs in the browser too ([WEB_PUSH.md](WEB_PUSH.md)) |
 | `debug` | Runtime statistics |
 | `internal/wire_decode` | Fail-fast decoders the generated codecs read models and events with, on the server and in the browser, keeping `gleam/dynamic/decode` errors |
+| `internal/async_wire` | The wire format of `async` in the generated codecs |
 | `internal/ascii` | ASCII-only case folding for protocol text (header names, tokens, schemes, attribute names, Gleam names in the build); Unicode folding would make the Kelvin sign equal `k`. The one ASCII folding on each target (`brazier_ascii_ffi.erl`, `.mjs`) |
 
 ### Tooling
@@ -524,7 +538,8 @@ src/
 brazier_client/src/
   brazier_client_ffi.mjs   # Browser runtime
   brazier_client/patch.mjs # JSON Patch, versions, send budget, backoff
-examples/                 # 24 apps, each built with `gleam run -m brazier/build`
+  brazier_client/connection.mjs # Connection settings, quick reconnect, shown state
+examples/                 # 27 apps, each built with `gleam run -m brazier/build`
 test/                     # Unit, runtime, integration, build and cluster tests
 test_all_cdp.py           # Browser tests over the examples (see TESTING.md)
 ```

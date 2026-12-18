@@ -3,6 +3,7 @@
 
 import brazier
 import brazier/application
+import brazier/connection
 import brazier/effect
 import brazier/element
 import brazier/error
@@ -295,6 +296,32 @@ pub fn missing_secret_key_is_a_config_error_test() {
   assert string.contains(reason, "SECRET_KEY")
   assert string.contains(reason, "config.secret_key()")
   assert log_capture.has(logs, level: "error", containing: ["has no secret_key"])
+}
+
+// --- connection ---
+
+pub fn connection_settings_reach_the_config_test() {
+  let settings =
+    connection.Config(..connection.default_config(), quiet_ms: 1500)
+  assert config(keyed(counter())).connection == connection.default_config()
+  assert config(keyed(counter()) |> brazier.connection(settings)).connection
+    == settings
+}
+
+pub fn connection_settings_that_cannot_work_are_a_config_error_test() {
+  // The default server closes a connection silent for 90 s.
+  let app =
+    keyed(counter())
+    |> brazier.connection(
+      connection.Config(..connection.default_config(), heartbeat_ms: 90_000),
+    )
+  let #(result, logs) =
+    log_capture.capture(fn() { brazier.to_config(app, int_codec(), 8080) })
+  let assert Error(error.ConfigError(reason:)) = result
+  assert string.contains(reason, "ws_idle_timeout_ms")
+  assert log_capture.has(logs, level: "error", containing: [
+    "connection.heartbeat_ms",
+  ])
 }
 
 // --- middleware ---
