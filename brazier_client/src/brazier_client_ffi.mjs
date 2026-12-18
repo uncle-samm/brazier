@@ -184,6 +184,9 @@ let currentModelVersion = 0;
 // The highest event or navigation clock the server has acknowledged on this
 // connection.
 let latestAckClock = 0;
+// The same, with the frames whose model is held (shouldHoldServerState) and
+// so is not applied yet: what the server has handled, shown or not.
+let heardAckClock = 0;
 // The highest event clock written to the current socket.
 let writtenEventClock = 0;
 // The highest clock, of an event or a navigation, written to the current
@@ -329,7 +332,7 @@ function ensureHookRegistry() {
   window.brazierClient.connection = () => ({
     state: shownConnection,
     pending: pendingCount(),
-    navigating: unrenderedNavigations.length > 0,
+    navigating: isNavigating(),
   });
   window.brazierClient.reconnect = reconnectNow;
   // Hooks a script registered before the client booted, in any order with
@@ -1648,9 +1651,10 @@ function connect() {
   modelSynced = false;
   currentModelVersion = 0;
   latestAckClock = 0;
+  heardAckClock = 0;
   writtenEventClock = 0;
   writtenClock = 0;
-  rateLimited = false;
+  rateLimitedAt = 0;
   syncRequestInFlight = false;
   syncGaveUp = false;
   showNavigating();
@@ -2124,9 +2128,15 @@ function showPending() {
   else html.setAttribute("data-brazier-pending", String(count));
 }
 
+// Whether a navigation waits for its page. Once the client gave up none will
+// come.
+function isNavigating() {
+  return unrenderedNavigations.length > 0 && !syncGaveUp && !gaveUp;
+}
+
 function showNavigating() {
   const html = document.documentElement;
-  if (unrenderedNavigations.length === 0 || syncGaveUp || gaveUp) html.removeAttribute("data-brazier-navigating");
+  if (!isNavigating()) html.removeAttribute("data-brazier-navigating");
   else html.setAttribute("data-brazier-navigating", "");
 }
 
@@ -2180,6 +2190,12 @@ function refuseOnlineOnly(name, el) {
 // online-only events that waited for one are not sent later, when the user
 // no longer expects them.
 function refuseWaitingOnlineOnly() {
+  for (const { name, el } of dropWaitingOnlineOnly()) refuseOnlineOnly(name, el);
+}
+
+// Take the waiting online-only events out; the caller tells the page
+// (refuseOnlineOnly) once its own state is settled.
+function dropWaitingOnlineOnly() {
   const refused = [];
   for (const [key, entry] of debounced) {
     if (!entry.origin.onlineOnly) continue;
@@ -2209,7 +2225,7 @@ function refuseWaitingOnlineOnly() {
     if (simple) undoPrediction();
   }
   showPending();
-  for (const { name, el } of refused) refuseOnlineOnly(name, el);
+  return refused;
 }
 
 // Events of a `simple` app left the queue unsent, so the page must not show
@@ -2262,7 +2278,7 @@ function releaseEarlyMarks(entry) {
 // Nothing will answer any more: no element may go on saying it loads.
 function abandonInFlight(why) {
   // Another connection may still come (syncGaveUp), too late for these.
-  refuseWaitingOnlineOnly();
+  const refused = dropWaitingOnlineOnly();
   const count = pendingCount();
   for (const [clock, entry] of inFlight) releaseEntry(clock, entry);
   for (const entry of pendingEarlyEvents) releaseEarlyMarks(entry);
@@ -2272,6 +2288,7 @@ function abandonInFlight(why) {
   showPending();
   showNavigating();
   if (count > 0) console.error("[brazier] " + count + " event(s) have no answer: " + why);
+  for (const { name, el } of refused) refuseOnlineOnly(name, el);
 }
 
 // Mark `els` as waiting for `token`. Their own attributes are set over what
@@ -2459,15 +2476,15 @@ function handleServerTitle(title) {
 // the runtime saw it, which nothing acknowledges. Every other error is the
 // runtime's, whose events are acknowledged too.
 const UNACKNOWLEDGED_REFUSALS = new Set(["Rate limited", "Batch too large", "Invalid message", "Invalid event ops", "Invalid page path"]);
-// "Rate limited" was received and no refused navigation taken out since
-// (takeRefusedNavigation).
-let rateLimited = false;
+// writtenClock when the last "Rate limited" arrived, or 0. What was refused
+// is at or before it, so an answer that covers it ends it (handleSynced).
+let rateLimitedAt = 0;
 
 function handleServerError(reason) {
   console.error("[brazier] Server error:", reason);
   trace("server_error", { reason });
   if (UNACKNOWLEDGED_REFUSALS.has(reason)) {
-    if (reason === "Rate limited") rateLimited = true;
+    if (reason === "Rate limited") rateLimitedAt = writtenClock;
     // The server rejected a whole message, so the client may hold optimistic
     // state the server never saw, and no ack will end the message's entry
     // in flight. The rejected message may have been our request_sync, so an
@@ -2663,6 +2680,7 @@ function handleModelSync(model, version, ackClock) {
     modelSyncFailed(version, "invalid ack_clock " + JSON.stringify(ackClock));
     return;
   }
+  heardAckClock = Math.max(heardAckClock, ackClock);
   const verdict = classifyModelSync({ version: currentModelVersion, synced: modelSynced }, version);
   if (verdict === "invalid") {
     modelSyncFailed(version, "invalid version " + JSON.stringify(version));
@@ -2735,8 +2753,10 @@ function handleSynced(clock) {
     return;
   }
   trace("synced", { clock, latestAckClock });
+  const again = rateLimitedAt > 0;
+  if (clock >= rateLimitedAt) rateLimitedAt = 0;
   if (clock <= latestAckClock) return;
-  const refusedNavigation = takeRefusedNavigation(latestAckClock, clock);
+  const refusedNavigation = takeRefusedNavigation(Math.max(heardAckClock, latestAckClock), clock, again);
   handleAckPatch(currentModelVersion, clock);
   if (refusedNavigation !== null) sendNavigate(currentPath(), refusedNavigation.hash, refusedNavigation.restore, null);
 }
@@ -2808,6 +2828,7 @@ function handlePatch(ops, version, ackClock) {
     requestFullSync("patch_apply_failed");
     return;
   }
+  heardAckClock = Math.max(heardAckClock, ackClock);
   // A held patch still advances the cached authoritative model, so the
   // next patch builds on it; only adopting and rendering it waits.
   if (shouldHoldServerState(ackClock, "patch", version)) {
@@ -3051,14 +3072,13 @@ function settleNavigations() {
 
 // Take out the navigations the server refused: those written before the
 // answered request_sync that its model_sync did not acknowledge.
-// Returns the scroll { hash, restore } of one to send again, or null. The
+// Returns the scroll { hash, restore } of one to send again (`again`: the
+// rate limit refused something since the last answer), or null. The
 // paced queue keeps a page within the rate limit, so the second try goes
 // through; a navigation refused for its path would be refused each time.
-function takeRefusedNavigation(ackClock, answersUpTo) {
+function takeRefusedNavigation(ackClock, answersUpTo, again) {
   const refused = unrenderedNavigations.filter((clock) => clock > ackClock && clock <= answersUpTo);
   if (refused.length === 0) return null;
-  const again = rateLimited;
-  rateLimited = false;
   unrenderedNavigations = unrenderedNavigations.filter((clock) => !refused.includes(clock));
   showNavigating();
   if (unrenderedNavigations.length > 0) return null;

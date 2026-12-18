@@ -103,11 +103,13 @@ While the page shows `reconnecting`, `offline` or `error`:
   why nothing happened.
 
 A link to another page of the app inside an `online_only` element is refused
-in the same way, with `navigate` as the `event`.
+in the same way, with `navigate` as the `event`. One clicked within the quiet
+period does navigate, when the connection is back: the address has changed
+already, and a page that comes late does no harm.
 
-An event made within the quiet period, or still held back by a debounce, waits for the connection. If that
-period ends first, the event is dropped and `brazier:refused` is dispatched.
-It is never sent later.
+Any other event made within the quiet period, or still held back by a
+debounce, waits for the connection. If that period ends first, the event is
+dropped and `brazier:refused` is dispatched. It is never sent later.
 
 One case no client can rule out: the connection is lost after the event was
 sent and before the answer came. The client does not send it again, and the

@@ -1085,7 +1085,7 @@
 - [x] **Navigation**: `data-brazier-navigating` until the route is rendered.
 - [x] **`brazier/async`** with its codec, and lint rule 11
   (`async-state-hidden`).
-- [x] **Tests**: 35 new client scenarios (141), `async_test`,
+- [x] **Tests**: 37 new client scenarios (143), `async_test`,
   `connection_test` (its defaults are compared with the client's),
   `examples/loading` in the browser suite.
 - Found by the browser suite: a socket the client closes over a dead network

@@ -4485,6 +4485,53 @@ scenario("once the client gave up, a click or a link leaves nothing loading", as
   fire(el("#go"), "click");
   assert.equal(loading("#go"), null);
   assert.equal(html("data-brazier-navigating"), null);
+  assert.equal(window.brazierClient.connection().navigating, false);
+});
+
+scenario("a page told of a refusal as the client gives up finds nothing waiting", async () => {
+  await connected({ view: loadingView });
+  const s = sockets[0];
+  // Over the send budget, so the delete waits in the queue.
+  for (let i = 0; i < 200; i++) fire(el("#t"), "input");
+  fire(el("#go"), "click");
+  fire(el("#del"), "click");
+  assert.ok(!s.msgs().some((m) => m.del));
+  const seen = [];
+  // What a listener would read: the state as each event is dispatched.
+  dispatched.push = (d) => {
+    if (d.type === "brazier:refused") seen.push(window.brazierClient.connection());
+    return Array.prototype.push.call(dispatched, d);
+  };
+  try {
+    for (let i = 0; i < 4; i++) sync(s, 1, { bad: true });
+  } finally {
+    delete dispatched.push;
+  }
+  assert.deepEqual(seen, [{ state: "error", pending: 0, navigating: false }]);
+});
+
+scenario("a navigation the server handled is not sent again when a later event is refused", async () => {
+  const view = (model) => ({ html: `<button id="b" data-brazier-on-click="0">${model.count}</button><a id="go" href="/b">b</a>`, handlers: [{ name: "click", id: "0", decode: () => ok({}) }] });
+  await connected({ view, simple: true, update: (m) => ({ count: m.count + 1 }) });
+  const s = sockets[0];
+  fire(el("#go"), "click");
+  fire(el("#b"), "click");
+  const button = el("#b");
+  // The new page, held while the click has no answer.
+  patch(s, 1, [{ op: "replace", path: "/count", value: 50 }], 1);
+  assert.equal(el("#b").textContent, "1");
+  s.deliver({ type: "error", reason: "Rate limited" });
+  answerSync(s, 1, { count: 50 }, 1);
+  assert.equal(s.types().filter((t) => t === "navigate").length, 1);
+  assert.equal(el("#b").textContent, "50");
+  assert.notEqual(el("#b"), button, "the new page replaces the old one");
+  assert.equal(html("data-brazier-navigating"), null);
+  assert.equal(loading("#b"), null);
+  // That refusal is dealt with: a path refused later is not tried again.
+  popTo("/bad");
+  s.deliver({ type: "error", reason: "Invalid page path" });
+  answerSync(s, 1, { count: 50 }, 1);
+  assert.equal(s.types().filter((t) => t === "navigate").length, 2);
 });
 
 scenario("a debounced online-only event is not sent after a loss either", async () => {
