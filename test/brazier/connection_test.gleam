@@ -20,7 +20,7 @@ pub fn a_setting_out_of_range_is_named_test() {
     #("reconnect_first_ms", Config(..default, reconnect_first_ms: 0)),
     #("reconnect_max_ms", Config(..default, reconnect_max_ms: 0)),
     #("connect_timeout_ms", Config(..default, connect_timeout_ms: 0)),
-    #("heartbeat_ms", Config(..default, heartbeat_ms: 0)),
+    #("heartbeat_ms", Config(..default, heartbeat_ms: 999)),
     #("heartbeat_timeout_ms", Config(..default, heartbeat_timeout_ms: 0)),
   ]
   list.each(too_small, fn(entry) {

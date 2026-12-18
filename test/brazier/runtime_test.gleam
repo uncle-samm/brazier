@@ -1039,6 +1039,34 @@ pub fn runtime_shutdown_stops_dynamic_subscription_listener_test() {
   let assert Error(Nil) = process.receive(proof_subject, 0)
 }
 
+pub fn a_sync_request_with_a_clock_is_answered_with_it_after_the_model_test() {
+  let assert Ok(subject) = runtime.start(counter_config(), test_context())
+  let conn = process.new_subject()
+  process.send(
+    subject,
+    runtime.ClientConnected(conn_id: "answered", subject: conn),
+  )
+  // Not joined: refused and logged, with nothing to answer.
+  process.send(
+    subject,
+    runtime.ClientSyncAnswered(conn_id: "answered", clock: 3),
+  )
+  process.send(
+    subject,
+    runtime.ClientJoined(conn_id: "answered", token: "", path: "/"),
+  )
+  let joined = await.settle(subject, conn)
+  assert !list.contains(joined, transport.SendSynced(clock: 3))
+  runtime.connect_transport(subject, 0).on_event(
+    "answered",
+    transport.ClientRequestSync(clock: 7),
+  )
+  let assert [
+    transport.SendModelSync(ack_clock: 0, ..),
+    transport.SendSynced(clock: 7),
+  ] = await.settle(subject, conn)
+}
+
 pub fn client_request_sync_sends_model_sync_without_mount_test() {
   let assert Ok(subject) = runtime.start(counter_config(), test_context())
   let transport_subject = process.new_subject()

@@ -102,7 +102,10 @@ While the page shows `reconnecting`, `offline` or `error`:
   and its `detail` is `{ event, connection }`, for a page that wants to say
   why nothing happened.
 
-An event made within the quiet period waits for the connection. If that
+A link to another page of the app inside an `online_only` element is refused
+in the same way, with `navigate` as the `event`.
+
+An event made within the quiet period, or still held back by a debounce, waits for the connection. If that
 period ends first, the event is dropped and `brazier:refused` is dispatched.
 It is never sent later.
 
@@ -279,7 +282,7 @@ pub fn patient(
 | `heartbeat_timeout_ms` | 8000 | How long the answer may take before the client opens a new connection |
 
 `brazier.start` fails with a `ConfigError` on settings that cannot work: one
-that is out of range (at most an hour), `reconnect_max_ms` below
+that is out of range (at most an hour, and `heartbeat_ms` at least a second), `reconnect_max_ms` below
 `reconnect_first_ms`, or a `heartbeat_ms` that is not below the server's
 `ws_idle_timeout_ms` ([SECURITY.md](SECURITY.md)).
 

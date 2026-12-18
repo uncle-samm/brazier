@@ -1085,12 +1085,15 @@
 - [x] **Navigation**: `data-brazier-navigating` until the route is rendered.
 - [x] **`brazier/async`** with its codec, and lint rule 11
   (`async-state-hidden`).
-- [x] **Tests**: 28 new client scenarios (134), `async_test`,
+- [x] **Tests**: 35 new client scenarios (141), `async_test`,
   `connection_test` (its defaults are compared with the client's),
   `examples/loading` in the browser suite.
 - Found by the browser suite: a socket the client closes over a dead network
   stays in `CLOSING` and nothing noticed. The heartbeat's deadline now runs for
   it too.
+- Found by a cross-family review: an answer to an older `request_sync` could
+  end the wait of a newer event. Which request a `model_sync` answers cannot
+  be told on the client, so the server now says it (`synced`).
 - The suite pauses the server's process (`pause_server`) to read what a page
   shows while it waits. A paused server answers no close handshake, so the
   reconnect check drops the socket with `brazierClient.reconnect()`.

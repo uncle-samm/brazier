@@ -789,17 +789,27 @@ fn async_case_violations(
   let states = fn(clause: glance.Clause) {
     list.flatten(clause.patterns) |> list.filter_map(async_state(names, _))
   }
-  let named = list.flat_map(clauses, states)
+  // A guarded arm leaves its state to the arms after it when the guard is
+  // false.
+  let named =
+    list.filter(clauses, fn(clause) { option.is_none(clause.guard) })
+    |> list.flat_map(states)
   // Only what a catch-all is the one arm for is hidden by it.
   let unnamed =
     list.filter(shown_states, fn(state) { !list.contains(named, state) })
   list.flat_map(clauses, fn(clause) {
-    let hidden = case is_element_none(names, clause.body), named {
-      True, [_, ..] ->
-        case list.any(clause.patterns, list.all(_, is_catch_all)) {
-          True -> unnamed
-          False -> list.filter(shown_states, list.contains(states(clause), _))
-        }
+    let hidden = case
+      is_element_none(names, clause.body),
+      list.flat_map(clauses, states)
+    {
+      True, [_, ..] -> {
+        let own = states(clause)
+        let catch_all = list.any(clause.patterns, list.all(_, is_catch_all))
+        list.filter(shown_states, fn(state) {
+          list.contains(own, state)
+          || { catch_all && list.contains(unnamed, state) }
+        })
+      }
       _, _ -> []
     }
     case hidden {
@@ -867,6 +877,8 @@ fn is_element_none(names: AsyncNames, expression: glance.Expression) -> Bool {
     ) -> list.contains(names.none_qualifiers, qualifier)
     glance.Call(function: glance.Variable(name:, ..), arguments: [], ..) ->
       list.key_find(names.none_unqualified, name) == Ok("none")
+    glance.Block(statements: [glance.Expression(inner)], ..) ->
+      is_element_none(names, inner)
     _ -> False
   }
 }

@@ -788,6 +788,13 @@ function frame(fields, streams) {
 function sync(socket, version, model, ackClock = 0, streams = []) {
   socket.deliver(frame({ type: "model_sync", model, version, ack_clock: ackClock }, streams));
 }
+// Answer a request_sync as the server does: the model, then the clock the
+// request carried (the last request by default).
+function answerSync(socket, version, model, ackClock = 0, request = socket.sent.filter((s) => s.msg.type === "request_sync").at(-1)) {
+  sync(socket, version, model, ackClock);
+  if (request.msg.clock > 0) socket.deliver({ type: "synced", clock: request.msg.clock });
+  flushRaf();
+}
 function patch(socket, version, ops, ackClock = 0, streams = []) {
   socket.deliver(frame({ type: "patch", ops, version, ack_clock: ackClock }, streams));
   flushRaf();
@@ -4232,7 +4239,7 @@ scenario("an event the server refused without an ack stops loading with the resy
     s.deliver({ type: "error", reason });
     assert.equal(s.types().at(-1), "request_sync", reason);
     fire(el("#f"), "submit", { submitter: el("#send") });
-    sync(s, 0, { count: 0 }, 0);
+    answerSync(s, 0, { count: 0 });
     assert.equal(loading("#save"), null, "settled by the model that answers the request");
     assert.equal(loading("#f"), "submit", "written after the request, so not settled by it");
     patch(s, 0, [], 2);
@@ -4246,7 +4253,7 @@ scenario("a simple app's refused event gives its prediction back with the resync
   fire(el("#b"), "click");
   assert.equal(el("#b").textContent, "1");
   sockets[0].deliver({ type: "error", reason: "Rate limited" });
-  sync(sockets[0], 0, { count: 0 }, 0);
+  answerSync(sockets[0], 0, { count: 0 });
   assert.equal(el("#b").textContent, "0");
   assert.equal(loading("#b"), null);
 });
@@ -4408,7 +4415,7 @@ scenario("a rate-limited navigation is sent again, one refused for its path is n
   const s = sockets[0];
   fire(el("#go"), "click");
   s.deliver({ type: "error", reason: "Rate limited" });
-  sync(s, 0, { count: 0 }, 0);
+  answerSync(s, 0, { count: 0 });
   assert.deepEqual(s.sent.filter((m) => m.msg.type === "navigate").map((m) => [m.msg.path, m.msg.clock]), [["/b", 1], ["/b", 2]]);
   assert.equal(html("data-brazier-navigating"), "");
   patch(s, 1, [{ op: "replace", path: "/count", value: 1 }], 2);
@@ -4416,10 +4423,140 @@ scenario("a rate-limited navigation is sent again, one refused for its path is n
 
   popTo("/bad");
   s.deliver({ type: "error", reason: "Invalid page path" });
-  sync(s, 1, { count: 1 }, 2);
+  answerSync(s, 1, { count: 1 }, 2);
   assert.equal(s.types().filter((t) => t === "navigate").length, 3);
   assert.equal(html("data-brazier-navigating"), null);
   assert.equal(errorsMatching("refused the navigation to /bad").length, 1);
+});
+
+scenario("an answer to an earlier resync, or a model nobody asked for, settles nothing newer", async () => {
+  await connected({ view: loadingView });
+  const s = sockets[0];
+  fire(el("#save"), "click");
+  fire(el("#del"), "click");
+  s.deliver({ type: "error", reason: "Rate limited" });
+  const first = s.sent.at(-1);
+  assert.deepEqual(first.msg, { type: "request_sync", clock: 2 });
+  fire(el("#go"), "click");
+  // The second refusal was for clock 2 too, and asks again after clock 3.
+  s.deliver({ type: "error", reason: "Rate limited" });
+  assert.deepEqual(s.sent.at(-1).msg, { type: "request_sync", clock: 3 });
+  answerSync(s, 0, { count: 0 }, 0, first);
+  assert.equal(loading("#save"), null);
+  assert.equal(loading("#del"), null);
+  assert.equal(loading("#go"), "navigate", "the server has not seen the navigation");
+  assert.equal(html("data-brazier-navigating"), "");
+  sync(s, 0, { count: 0 }, 0);
+  assert.equal(loading("#go"), "navigate");
+  assert.equal(s.types().filter((t) => t === "navigate").length, 1, "and it is not sent twice");
+  patch(s, 1, [{ op: "replace", path: "/count", value: 1 }], 3);
+  assert.equal(loading("#go"), null);
+  assert.equal(html("data-brazier-navigating"), null);
+  s.deliver({ type: "synced", clock: 3 });
+  assert.equal(s.types().filter((t) => t === "navigate").length, 1);
+  s.deliver({ type: "synced" });
+  assert.equal(errorsMatching("synced frame has no valid clock").length, 1);
+});
+
+scenario("a simple app's button loads until the render its ack causes", async () => {
+  const view = (model) => ({ html: `<button id="b" data-brazier-on-click="0">${model.count}</button>`, handlers: [{ name: "click", id: "0", decode: () => ok({}) }] });
+  await connected({ view, simple: true, update: (m) => ({ count: m.count + 1 }) });
+  fire(el("#b"), "click");
+  sockets[0].deliver({ type: "patch", ops: [], version: 0, ack_clock: 1, streams: [] });
+  assert.equal(loading("#b"), "click", "the model it brings back is not on the page yet");
+  flushRaf();
+  assert.equal(el("#b").textContent, "0");
+  assert.equal(loading("#b"), null);
+});
+
+scenario("once the client gave up, a click or a link leaves nothing loading", async () => {
+  // It never got a model.
+  await loadRuntime({ view: loadingView, ssr: loadingView({ count: 0 }).html });
+  sockets[0].open();
+  for (let i = 0; i < 4; i++) sync(sockets[0], 0, { bad: true });
+  assert.equal(html("data-brazier-connection"), "error");
+  fire(el("#save"), "click");
+  assert.equal(loading("#save"), null);
+  assert.equal(html("data-brazier-pending"), null);
+  assert.equal(errorsMatching("the client stopped before the page was ready").length, 1);
+
+  await connected({ view: loadingView });
+  for (let i = 0; i < 4; i++) sync(sockets[0], 1, { bad: true });
+  fire(el("#go"), "click");
+  assert.equal(loading("#go"), null);
+  assert.equal(html("data-brazier-navigating"), null);
+});
+
+scenario("a debounced online-only event is not sent after a loss either", async () => {
+  const view = (model) => ({
+    html: `<button id="del" data-brazier-online-only="" data-brazier-on-click="0">${model.count}</button><button id="other" data-brazier-on-click="1">x</button>`,
+    handlers: [
+      { name: "click", id: "0", debounce: 5000, decode: () => ok({ del: true }) },
+      { name: "click", id: "1", debounce: 5000, decode: () => ok({ other: true }) },
+    ],
+  });
+  await connected({ view });
+  fire(el("#del"), "click");
+  fire(el("#other"), "click");
+  sockets[0].serverClose(1006);
+  advance(700);
+  assert.equal(refusals().length, 1);
+  const s = sockets.at(-1);
+  s.open();
+  sync(s, 0, { count: 0 });
+  advance(6000);
+  assert.deepEqual(s.msgs(), [{ other: true }]);
+  assert.equal(refusals().length, 1);
+});
+
+scenario("taking back a prediction does not end a navigation that waits", async () => {
+  const view = (model) => ({
+    html: `<button id="b" data-brazier-online-only="" data-brazier-on-click="0">${model.count}</button><a id="go" href="/b">b</a>`,
+    handlers: [{ name: "click", id: "0", decode: () => ok({}) }],
+  });
+  await connected({ view, simple: true, update: (m) => ({ count: m.count + 1 }) }, { count: 5 });
+  sockets[0].serverClose(1006);
+  fire(el("#go"), "click");
+  fire(el("#b"), "click");
+  advance(reconnectDelay());
+  assert.equal(sockets.length, 2);
+  const button = el("#b");
+  advance(700);
+  assert.equal(el("#b").textContent, "5", "the prediction is taken back");
+  assert.equal(el("#b"), button, "on the page that is there");
+  assert.equal(html("data-brazier-navigating"), "", "the new page has not come");
+  sockets[1].open();
+  sync(sockets[1], 0, { count: 9 });
+  assert.notEqual(el("#b"), button, "the new page replaces the old one");
+  assert.equal(html("data-brazier-navigating"), null);
+});
+
+scenario("a link that is online-only is refused while the page shows a lost connection", async () => {
+  const view = () => ({ html: `<nav data-brazier-online-only=""><a id="go" href="/b">b</a></nav>`, handlers: [] });
+  await connected({ view });
+  sockets[0].serverClose(1006);
+  advance(700);
+  const before = location.pathname;
+  assert.equal(fire(el("#go"), "click").defaultPrevented, true);
+  assert.equal(refusals().length, 1);
+  assert.equal(location.pathname, before);
+  assert.equal(html("data-brazier-navigating"), null);
+});
+
+scenario("online-only is read from the page the click is handled on", async () => {
+  const view = (model) => ({
+    html: `<button id="b"${model.count > 0 ? ' data-brazier-online-only=""' : ""} data-brazier-on-click="0">x</button>`,
+    handlers: [{ name: "click", id: "0", debounce: 5000, decode: () => ok({ b: true }) }],
+  });
+  await connected({ view });
+  // Received and not rendered yet when the user clicks.
+  sockets[0].deliver({ type: "patch", ops: [{ op: "replace", path: "/count", value: 1 }], version: 1, ack_clock: 0, streams: [] });
+  assert.equal(el("#b").hasAttribute("data-brazier-online-only"), false, "not on the page yet");
+  fire(el("#b"), "click");
+  assert.equal(el("#b").hasAttribute("data-brazier-online-only"), true);
+  sockets[0].serverClose(1006);
+  advance(700);
+  assert.equal(refusals().length, 1);
 });
 
 let failures = 0;

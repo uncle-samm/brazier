@@ -113,6 +113,8 @@ pub fn validate(
 fn least(name: String) -> Int {
   case name {
     "quiet_ms" -> 0
+    // The client sends no two heartbeats within 500 ms.
+    "heartbeat_ms" -> 1000
     _ -> 1
   }
 }

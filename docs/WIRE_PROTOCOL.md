@@ -175,9 +175,11 @@ upgrade's page is gated the same way.
 
 **request_sync** -- Client requests a full authoritative model sync after it
 cannot safely apply a server patch. The server responds with `model_sync`
-without sending a new `mount`.
+without sending a new `mount`. `clock` is the last one the client wrote
+before the request, of an event or a navigation; when it is above 0 the
+server sends `synced` with it after the `model_sync`.
 ```json
-{"type": "request_sync"}
+{"type": "request_sync", "clock": 7}
 ```
 
 ## Server Messages (server to browser)
@@ -198,6 +200,15 @@ it is (not a JSON string holding it). `streams` is required (see
 **Streams** below).
 ```json
 {"type": "model_sync", "model": {"count": 1}, "version": 1, "ack_clock": 1, "streams": []}
+```
+
+**synced** -- The `request_sync` that carried `clock` is answered. The
+`model_sync` before it is the outcome of every message the client wrote up to
+`clock`, those the server refused without an `ack_clock` included, so the
+client stops waiting for them. A `model_sync` alone does not say that: one can
+also come unasked, or for an earlier request.
+```json
+{"type": "synced", "clock": 7}
 ```
 
 **patch** -- Incremental server-computed RFC 6902 JSON Patch ops against the
@@ -479,8 +490,8 @@ follows.
   `request_sync`, since the rejected message may have carried state the
   client already applied optimistically. So are `Invalid message`,
   `Invalid event ops` and `Invalid page path`: the server acknowledges none
-  of these, and the `model_sync` that answers ends the wait of the events
-  sent before it. A navigation refused by the rate limit is sent again. Other
+  of these, and the `synced` that follows the `model_sync` ends the wait of
+  the events sent before the request. A navigation refused by the rate limit is sent again. Other
   `error` reasons are logged.
 - Unknown server message types are logged as errors.
 - **Streams**: every `patch` and `model_sync` must carry a `streams` array

@@ -48,6 +48,17 @@ page by themselves, and `brazier/async` holds a value that arrives later.
 - `brazier/async`: `Async(value, error)`, which the Model can hold, with
   `load`, `from_result`, `map`, `map_error`, `value`, `is_loading` and `view`.
 - The lint rule `async-state-hidden`.
+- Wire protocol: `request_sync` carries a `clock`, and the server answers it
+  with a `synced` frame after the `model_sync`. A page loaded before the
+  upgrade sends no `clock` and gets no `synced`.
+
+### Breaking
+
+- `transport.ClientRequestSync` has a `clock`, `transport.ServerMessage` and
+  `InternalMessage` have a variant for `synced`, and `application.AppConfig`
+  and `ssr.SsrConfig` have a `connection`. Only code that builds or matches
+  these itself is affected; apps made with `brazier.app`, `brazier.simple` or
+  `brazier.application` are not.
 
 ### Changed
 

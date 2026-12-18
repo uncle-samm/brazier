@@ -187,12 +187,10 @@ let latestAckClock = 0;
 // The highest event clock written to the current socket.
 let writtenEventClock = 0;
 // The highest clock, of an event or a navigation, written to the current
-// socket, and what it was when the last request_sync was written. The server
-// handles a connection's messages in order, so the model_sync that answers
-// the request settles every clock up to that one: what it does not
-// acknowledge was refused.
+// socket. A request_sync carries it: the server handles a connection's
+// messages in order, so its answer settles every clock up to that one, and
+// what the answer does not acknowledge was refused (handleSynced).
 let writtenClock = 0;
-let syncRequestedAfter = 0;
 const TRACE_LIMIT = 400;
 const traceBuffer = [];
 const hookRegistry = new Map();
@@ -533,13 +531,16 @@ function renderNow(server = false) {
   // browser bench reads it (test_all_cdp.py, rows).
   mark("morph-start");
   liftLoadingMarks();
-  if (server && navigationRenderDue()) {
-    replaceRootChildren(appRoot, html);
-    settleNavigations();
-  } else {
-    morphInnerHTML(appRoot, html);
+  try {
+    if (server && navigationRenderDue()) {
+      replaceRootChildren(appRoot, html);
+      settleNavigations();
+    } else {
+      morphInnerHTML(appRoot, html);
+    }
+  } finally {
+    applyLoadingMarks();
   }
-  applyLoadingMarks();
   handlers = table;
   listenFor(eventNames);
   renderStreamContainers(containers);
@@ -678,15 +679,17 @@ function onDomEvent(event) {
   const name = event.type;
   let found = handlerTargets(name, target, event.bubbles);
   if (found.length === 0) return;
+  if (clientInitialized) {
+    // Ensure any coalesced server patch or stream update renders before handling
+    // a user interaction so handlers never run against stale closures or DOM.
+    flushServerRender();
+  }
   for (const f of found) f.origin = originOf(name, f.el, event.submitter || null);
   if (!clientInitialized) {
     found = admittedTargets(name, event, found);
     if (found.length > 0) enqueueEarlyEvent(name, event, found);
     return;
   }
-  // Ensure any coalesced server patch or stream update renders before handling
-  // a user interaction so handlers never run against stale closures or DOM.
-  flushServerRender();
   found = admittedTargets(name, event, found);
   if (found.length === 0) return;
   assertRendered("a " + name + " event");
@@ -859,6 +862,10 @@ function dispatchMsg(name, id, msg, origin) {
 // === Pre-hydration events ===
 
 function enqueueEarlyEvent(name, event, found) {
+  if (syncGaveUp || gaveUp) {
+    console.error("[brazier] " + name + " event dropped: the client stopped before the page was ready. Reload the page.");
+    return;
+  }
   if (found.some((f) => f.el.hasAttribute("data-brazier-prevent-" + name))) event.preventDefault();
   if (pendingEarlyEvents.length >= MAX_PENDING_EARLY_EVENTS) {
     console.error("[brazier] Early event queue full (" + MAX_PENDING_EARLY_EVENTS + "); " + name + " before the first model_sync was dropped");
@@ -964,7 +971,9 @@ function inputLocked() {
 // Decode an authoritative model (the parsed JSON value, never text) and
 // render it. Returns null on success or the reason it failed. Throws if the
 // app's code throws.
-function adoptAuthoritativeModel(modelValue) {
+// `server` is as for renderNow: false when the model is not news from the
+// server but the cached one, shown again (undoPrediction).
+function adoptAuthoritativeModel(modelValue, server = true) {
   const result = app.decode_model(modelValue);
   if (!result.isOk()) return "decode_model failed: " + String(result[0]);
   const model = result[0];
@@ -981,7 +990,7 @@ function adoptAuthoritativeModel(modelValue) {
     clientInitialized = true;
     console.log("[brazier] Client ready (from model_sync)");
   }
-  renderNow(true);
+  renderNow(server);
   return null;
 }
 
@@ -1222,11 +1231,11 @@ function withStreamMorph(fn) {
   let result;
   try {
     result = fn();
+    syncHooks(appRoot);
   } finally {
     morphFocused = null;
+    applyLoadingMarks();
   }
-  syncHooks(appRoot);
-  applyLoadingMarks();
   restoreReplacedFocus(appRoot, focused, focusedTag, focusedName, focusedValue, selStart, selEnd, locked);
   focusAutofocused(appRoot);
   return result;
@@ -1641,10 +1650,10 @@ function connect() {
   latestAckClock = 0;
   writtenEventClock = 0;
   writtenClock = 0;
-  syncRequestedAfter = 0;
   rateLimited = false;
   syncRequestInFlight = false;
   syncGaveUp = false;
+  showNavigating();
   consecutiveModelSyncFailures = 0;
   // The server counts its rate limit per connection, so a new socket starts
   // with a fresh budget. A queued request_sync is superseded by the join's
@@ -1807,8 +1816,11 @@ function showFatalError(message) {
 // Write one message to the socket. Returns false when it was not written.
 function writeSocket(socket, msg) {
   if (socket !== ws || socket.readyState !== WebSocket.OPEN) return false;
+  // A request_sync names the last clock written before it, and the server
+  // repeats it once it has answered (handleSynced).
+  const wire = msg.type === "request_sync" ? { ...msg, clock: writtenClock } : msg;
   try {
-    socket.send(JSON.stringify(msg));
+    socket.send(JSON.stringify(wire));
   } catch (e) {
     console.error("[brazier] WS send failed for " + msg.type + "; it stays queued:", e);
     return false;
@@ -1818,8 +1830,6 @@ function writeSocket(socket, msg) {
     const entry = inFlight.get(msg.clock);
     if (entry !== undefined) entry.socket = socket;
     probeIfSilent(socket, msg.type);
-  } else if (msg.type === "request_sync") {
-    syncRequestedAfter = writtenClock;
   }
   if (msg.type === "event") {
     writtenEventClock = Math.max(writtenEventClock, eventClockOf(msg));
@@ -2116,7 +2126,7 @@ function showPending() {
 
 function showNavigating() {
   const html = document.documentElement;
-  if (unrenderedNavigations.length === 0) html.removeAttribute("data-brazier-navigating");
+  if (unrenderedNavigations.length === 0 || syncGaveUp || gaveUp) html.removeAttribute("data-brazier-navigating");
   else html.setAttribute("data-brazier-navigating", "");
 }
 
@@ -2171,6 +2181,12 @@ function refuseOnlineOnly(name, el) {
 // no longer expects them.
 function refuseWaitingOnlineOnly() {
   const refused = [];
+  for (const [key, entry] of debounced) {
+    if (!entry.origin.onlineOnly) continue;
+    clearTimeout(entry.timer);
+    debounced.delete(key);
+    refused.push({ name: entry.name, el: entry.origin.el });
+  }
   pendingEarlyEvents = pendingEarlyEvents.filter((entry) => {
     const target = entry.targets.find((t) => t.origin.onlineOnly);
     if (target === undefined) return true;
@@ -2203,7 +2219,7 @@ function undoPrediction() {
   pendingModelEventClock = queuedEventClock();
   if (pendingModelEventClock > 0 || clientModelJson === null) return;
   predicted = false;
-  const failure = adoptAuthoritativeModel(clientModelJson);
+  const failure = adoptAuthoritativeModel(clientModelJson, false);
   if (failure !== null) throw new Error("[brazier] invariant violated: the cached model no longer decodes: " + failure);
 }
 
@@ -2245,6 +2261,8 @@ function releaseEarlyMarks(entry) {
 
 // Nothing will answer any more: no element may go on saying it loads.
 function abandonInFlight(why) {
+  // Another connection may still come (syncGaveUp), too late for these.
+  refuseWaitingOnlineOnly();
   const count = pendingCount();
   for (const [clock, entry] of inFlight) releaseEntry(clock, entry);
   for (const entry of pendingEarlyEvents) releaseEarlyMarks(entry);
@@ -2417,6 +2435,7 @@ function handleMessage(socket, raw) {
     case "navigate": handleServerNavigate(msg.path, msg.replace === true); break;
     case "hard_navigate": handleServerHardNavigate(msg.path); break;
     case "reload": console.log("[brazier] Hot reload: refreshing"); location.reload(); break;
+    case "synced": handleSynced(msg.clock); break;
     case "heartbeat_ack": break;
     case "error": handleServerError(msg.reason); break;
     case "title": handleServerTitle(msg.title); break;
@@ -2440,7 +2459,8 @@ function handleServerTitle(title) {
 // the runtime saw it, which nothing acknowledges. Every other error is the
 // runtime's, whose events are acknowledged too.
 const UNACKNOWLEDGED_REFUSALS = new Set(["Rate limited", "Batch too large", "Invalid message", "Invalid event ops", "Invalid page path"]);
-// "Rate limited" was received and no model_sync since (takeRefusedNavigation).
+// "Rate limited" was received and no refused navigation taken out since
+// (takeRefusedNavigation).
 let rateLimited = false;
 
 function handleServerError(reason) {
@@ -2636,8 +2656,6 @@ function handleModelSync(model, version, ackClock) {
   pendingPatchMeta = null;
   // Any model_sync answers an outstanding request_sync, applied or not.
   syncRequestInFlight = false;
-  const answersUpTo = syncRequestedAfter;
-  syncRequestedAfter = 0;
   mark("model-sync-start");
   // The server sends ack_clock on every model_sync. Without a valid one the
   // client cannot tell which of its events the model covers.
@@ -2645,10 +2663,6 @@ function handleModelSync(model, version, ackClock) {
     modelSyncFailed(version, "invalid ack_clock " + JSON.stringify(ackClock));
     return;
   }
-  // An answer to a request_sync settles what was written before the request:
-  // this model is the outcome of every such event, acknowledged or refused.
-  const refusedNavigation = takeRefusedNavigation(ackClock, answersUpTo);
-  ackClock = Math.max(ackClock, answersUpTo);
   const verdict = classifyModelSync({ version: currentModelVersion, synced: modelSynced }, version);
   if (verdict === "invalid") {
     modelSyncFailed(version, "invalid version " + JSON.stringify(version));
@@ -2699,11 +2713,32 @@ function handleModelSync(model, version, ackClock) {
   endQuietPeriod();
   showConnectionState();
   releaseInFlight(ackClock);
-  if (refusedNavigation !== null) sendNavigate(currentPath(), refusedNavigation.hash, refusedNavigation.restore, null);
   flushPendingEarlyEvents();
   pumpOutbound();
   mark("model-sync-end");
   measure("model-sync", "model-sync-start", "model-sync-end");
+}
+
+// The server answered the request_sync written after `clock`: the model_sync
+// before this frame is the outcome of every event and navigation up to it,
+// acknowledged or refused. Which request a model_sync answers cannot be told
+// from the frame itself, since one can also come unasked or for an earlier
+// request, and would then end the wait of an event the server has not seen.
+function handleSynced(clock) {
+  if (!isWireClock(clock)) {
+    console.error("[brazier] Server synced frame has no valid clock:", clock);
+    return;
+  }
+  // The model_sync was not applied: the next request's answer settles these.
+  if (!modelSynced) {
+    trace("synced.unapplied", { clock });
+    return;
+  }
+  trace("synced", { clock, latestAckClock });
+  if (clock <= latestAckClock) return;
+  const refusedNavigation = takeRefusedNavigation(latestAckClock, clock);
+  handleAckPatch(currentModelVersion, clock);
+  if (refusedNavigation !== null) sendNavigate(currentPath(), refusedNavigation.hash, refusedNavigation.restore, null);
 }
 
 function modelSyncFailed(version, reason) {
@@ -2808,12 +2843,13 @@ function handleAckPatch(version, ackClock) {
   const wasLocked = inputLocked();
   markServerAckApplied(ackClock);
   trace("patch.ack", { version, ackClock });
-  // A render still to come releases what this frame acknowledges itself.
-  if (!pendingServerModelRender && pendingStreamDom.length === 0) releaseInFlight(ackClock);
-  if (hasPendingModelEvent()) return;
   // The page shows the cached model unless a prediction or a locked input
   // needs the re-render below.
-  if (!wasPending && !(wasLocked && !inputLocked())) {
+  const rerender = !hasPendingModelEvent() && (wasPending || (wasLocked && !inputLocked()));
+  // A render still to come releases what this frame acknowledges itself.
+  if (!rerender && !pendingServerModelRender && pendingStreamDom.length === 0) releaseInFlight(ackClock);
+  if (hasPendingModelEvent()) return;
+  if (!rerender) {
     if (!pendingServerModelRender) resolveNavigations();
     return;
   }
@@ -3014,15 +3050,15 @@ function settleNavigations() {
 }
 
 // Take out the navigations the server refused: those written before the
-// request_sync this model_sync answers that the model does not acknowledge.
+// answered request_sync that its model_sync did not acknowledge.
 // Returns the scroll { hash, restore } of one to send again, or null. The
 // paced queue keeps a page within the rate limit, so the second try goes
 // through; a navigation refused for its path would be refused each time.
 function takeRefusedNavigation(ackClock, answersUpTo) {
   const refused = unrenderedNavigations.filter((clock) => clock > ackClock && clock <= answersUpTo);
+  if (refused.length === 0) return null;
   const again = rateLimited;
   rateLimited = false;
-  if (refused.length === 0) return null;
   unrenderedNavigations = unrenderedNavigations.filter((clock) => !refused.includes(clock));
   showNavigating();
   if (unrenderedNavigations.length > 0) return null;
@@ -3178,6 +3214,10 @@ function setupNavigation() {
       return;
     }
     e.preventDefault();
+    if (isAway(shownConnection) && isOnlineOnly(a)) {
+      refuseOnlineOnly("navigate", a);
+      return;
+    }
     if (path === currentPath()) return;
     leaveRoute(path);
     saveScroll("navigate");

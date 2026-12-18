@@ -697,7 +697,10 @@ pub fn to_config(
   port: Int,
 ) -> Result(application.AppConfig(state, msg), error.BrazierError) {
   use secret_key <- result.try(require_secret_key(app.secret_key))
-  use Nil <- result.try(check_connection(app.connection, app.security_limits))
+  use Nil <- result.try(application.check_connection(
+    app.connection,
+    app.security_limits,
+  ))
   let sync = app.sync
   let init_local = local.init(app.local)
   let encode_model = runtime.memoize_sync_encoder(sync, codec.encode_model)
@@ -754,21 +757,6 @@ fn require_secret_key(
     None -> {
       log.error("brazier", missing_secret_key_reason)
       Error(error.ConfigError(reason: missing_secret_key_reason))
-    }
-  }
-}
-
-fn check_connection(
-  config: connection.Config,
-  limits: transport.SecurityLimits,
-) -> Result(Nil, error.BrazierError) {
-  case
-    connection.validate(config, ws_idle_timeout_ms: limits.ws_idle_timeout_ms)
-  {
-    Ok(Nil) -> Ok(Nil)
-    Error(reason) -> {
-      log.error("brazier", reason)
-      Error(error.ConfigError(reason:))
     }
   }
 }

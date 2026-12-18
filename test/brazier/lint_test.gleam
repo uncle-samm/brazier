@@ -810,6 +810,32 @@ pub fn a_catch_all_that_hides_async_states_is_flagged_test() {
   assert str_contains(one.message, "state Failed.")
 }
 
+pub fn async_arms_that_only_seem_to_show_a_state_are_flagged_test() {
+  // Beside a catch-all, as a block, and behind a guard that can be false.
+  let assert [beside] =
+    async_view(
+      async_imports,
+      "    async.Ready(r) -> html.text(r)
+    async.Loading | _ -> element.none()",
+    )
+  assert str_contains(beside.message, "state Loading and Failed.")
+  let assert [block] =
+    async_view(
+      async_imports,
+      "    async.Failed(_) -> { element.none() }
+    _ -> html.text(\"Loading\")",
+    )
+  assert str_contains(block.message, "state Failed.")
+  let assert [guarded] =
+    async_view(
+      async_imports,
+      "    async.Failed(reason) -> html.text(reason)
+    async.Loading if slow -> html.text(\"Loading\")
+    _ -> element.none()",
+    )
+  assert str_contains(guarded.message, "state Loading.")
+}
+
 pub fn async_names_follow_the_imports_test() {
   let assert [_aliased] =
     async_view(

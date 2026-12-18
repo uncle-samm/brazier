@@ -184,6 +184,10 @@ pub fn start(config: AppConfig(state, msg)) -> Result(App, error.BrazierError) {
   // A weak secret makes every signed join token forgeable: refuse to start.
   use _ <- result.try(brazier_config.validate_secret_key(config.secret_key))
   use Nil <- result.try(start_telemetry())
+  use Nil <- result.try(check_connection(
+    config.connection,
+    config.security_limits,
+  ))
   use config <- result.try(apply_shutdown_timeout(config))
   use Nil <- result.try(
     pubsub.start_with(config.pubsub)
@@ -253,6 +257,24 @@ type PreparedSupervised(state, msg) {
   )
 }
 
+/// Refuse connection settings the browser could not run with
+/// (`connection.validate`).
+@internal
+pub fn check_connection(
+  config: connection.Config,
+  limits: transport.SecurityLimits,
+) -> Result(Nil, error.BrazierError) {
+  case
+    connection.validate(config, ws_idle_timeout_ms: limits.ws_idle_timeout_ms)
+  {
+    Ok(Nil) -> Ok(Nil)
+    Error(reason) -> {
+      log.error("brazier.application", reason)
+      Error(error.ConfigError(reason:))
+    }
+  }
+}
+
 fn prepare_supervised(
   config: AppConfig(state, msg),
 ) -> Result(PreparedSupervised(state, msg), error.BrazierError) {
@@ -263,6 +285,10 @@ fn prepare_supervised(
     brazier_config.framework_env_vars,
   ))
   use _ <- result.try(brazier_config.validate_secret_key(config.secret_key))
+  use Nil <- result.try(check_connection(
+    config.connection,
+    config.security_limits,
+  ))
   use config <- result.try(apply_shutdown_timeout(config))
   use pubsub_child <- result.try(
     pubsub.supervised(config.pubsub)
