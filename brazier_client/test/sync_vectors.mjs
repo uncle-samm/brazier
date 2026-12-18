@@ -40,6 +40,14 @@ import {
   MAX_RELOADS,
   RELOAD_WINDOW_MS,
 } from "../src/brazier_client/patch.mjs";
+import {
+  CONNECTION_DEFAULTS,
+  connectionStateOf,
+  isAway,
+  parseConnectionConfig,
+  quickReconnectDelayMs,
+  reconnectPace,
+} from "../src/brazier_client/connection.mjs";
 import { decodeStreams } from "../src/brazier_client/stream.mjs";
 
 let checks = 0;
@@ -361,6 +369,58 @@ check("an empty streams array changes no stream", () => {
 check("a streams entry with a missing field is malformed", () => {
   const streams = [{ name: "s", keep: "last", limit: 3, reset: false, deletes: [] }];
   assert.throws(() => assertFrameStreams({ type: "model_sync", streams }, "model_sync"), /inserts is not an array/);
+});
+
+// --- The connection lifecycle ---
+check("connection settings: none is the defaults, and every other value is checked", () => {
+  assert.equal(parseConnectionConfig(null), CONNECTION_DEFAULTS);
+  const changed = { ...CONNECTION_DEFAULTS, quiet_ms: 0, heartbeat_ms: 1 };
+  assert.deepEqual(parseConnectionConfig(JSON.stringify(changed)), changed);
+  for (const raw of ["", "{", "null", "[]", "3", "{}"]) {
+    assert.throws(() => parseConnectionConfig(raw), /parseConnectionConfig/, raw);
+  }
+  const refused = [
+    { quiet_ms: -1 }, { quiet_ms: 1.5 }, { quiet_ms: "700" }, { quiet_ms: null },
+    { reconnect_first_ms: 0 }, { reconnect_max_ms: 499 }, { connect_timeout_ms: 0 },
+    { heartbeat_ms: 0 }, { heartbeat_timeout_ms: 0 }, { other_ms: 5 },
+  ];
+  for (const change of refused) {
+    const raw = JSON.stringify({ ...CONNECTION_DEFAULTS, ...change });
+    assert.throws(() => parseConnectionConfig(raw), /parseConnectionConfig/, raw);
+  }
+});
+
+check("only a lost network or a server going away is retried quickly", () => {
+  for (const code of [1000, 1001, 1005, 1006, 1012]) assert.equal(reconnectPace(code, false), "quick", String(code));
+  for (const code of [1008, 1011, 1013, 4000, 4401, 4600]) assert.equal(reconnectPace(code, false), "paced", String(code));
+  assert.equal(reconnectPace(1006, true), "paced");
+  assert.throws(() => reconnectPace(undefined, false), /close code/);
+});
+
+check("quick tries double up to the maximum and wait between half and all of it", () => {
+  const wait = (attempts, random) => quickReconnectDelayMs(attempts, random, CONNECTION_DEFAULTS);
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 1000].map((n) => wait(n, 0)), [250, 500, 1000, 2000, 2500, 2500, 2500]);
+  assert.equal(wait(0, 0.999999), 500);
+  assert.equal(wait(1000, 0.999999), 5000);
+  for (const [attempts, random] of [[-1, 0], [0.5, 0], [0, 1], [0, -0.1], [0, NaN]]) {
+    assert.throws(() => wait(attempts, random), /quickReconnectDelayMs/);
+  }
+});
+
+check("the page shows a loss only after the quiet period", () => {
+  const state = (facts) =>
+    connectionStateOf({ failed: false, synced: false, quietOver: false, online: true, shown: "connected", ...facts });
+  assert.equal(state({}), "connected");
+  assert.equal(state({ online: false }), "connected");
+  assert.equal(state({ shown: "connecting" }), "connecting");
+  assert.equal(state({ quietOver: true }), "reconnecting");
+  assert.equal(state({ quietOver: true, online: false }), "offline");
+  assert.equal(state({ quietOver: true, online: false, synced: true }), "connected");
+  assert.equal(state({ failed: true, synced: true }), "error");
+  assert.deepEqual(
+    ["connecting", "connected", "reconnecting", "offline", "error"].map(isAway),
+    [false, false, true, true, true],
+  );
 });
 
 // --- Server frame replay ---

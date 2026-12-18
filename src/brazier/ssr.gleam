@@ -10,6 +10,7 @@
 ///
 /// Reference: LiveView two-phase mount (dead render → live mount),
 /// Phoenix.Token (sign/verify with max_age), Leptos SSR modes.
+import brazier/connection
 import brazier/cookie
 import brazier/effect.{type Effect}
 import brazier/element.{type Element}
@@ -66,6 +67,9 @@ pub type SsrConfig(state, msg) {
     head_html: Option(String),
     /// Enable framework-owned client tracing.
     dev_mode: Bool,
+    /// How the browser keeps its connection, rendered on the app root when
+    /// it differs from the settings the client has already.
+    connection: connection.Config,
     /// The client-visible model encoder, set only when the app opted into
     /// state recovery (`brazier.with_state_recovery`). The join token then
     /// carries the same JSON the client receives in model_sync, so it never
@@ -383,6 +387,7 @@ fn render_state(
           view_html,
           config.head_html,
           config.dev_mode,
+          config.connection,
           Some(bundle),
           dev_build(),
         )
@@ -433,6 +438,7 @@ fn render_error_page(
       element.to_string(page),
       config.head_html,
       config.dev_mode,
+      config.connection,
       None,
       None,
     )
@@ -780,6 +786,7 @@ fn build_html_document(
   view_html: String,
   head_html: Option(String),
   dev_mode: Bool,
+  connection: connection.Config,
   bundle: Option(String),
   dev_build: Option(String),
 ) -> String {
@@ -794,6 +801,13 @@ fn build_html_document(
   let dev_build_attribute = case dev_build {
     Some(id) -> " data-brazier-dev-build=\"" <> render.escape_html(id) <> "\""
     None -> ""
+  }
+  let connection_attribute = case connection == connection.default_config() {
+    True -> ""
+    False ->
+      " data-brazier-connection-config=\""
+      <> render.escape_attr(connection.to_json(connection))
+      <> "\""
   }
   string.concat([
     "<!DOCTYPE html>",
@@ -812,6 +826,7 @@ fn build_html_document(
     },
     "\"",
     dev_build_attribute,
+    connection_attribute,
     ">",
     view_html,
     "</div>",

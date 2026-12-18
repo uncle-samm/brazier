@@ -29,6 +29,8 @@ pub type FieldType {
   ListType(inner: FieldType)
   DictType(key: FieldType, value: FieldType)
   TupleType(elements: List(FieldType))
+  /// `brazier/async.Async(value, error)`.
+  AsyncType(value: FieldType, error: FieldType)
   /// A user-defined type. `module` is the path of the module that defines
   /// it, such as `app/card`.
   NamedType(module: String, name: String)
@@ -202,6 +204,8 @@ fn resolve_from_module(
     "gleam/option", "Option", [inner] -> OptionType(resolve(scope, inner))
     "gleam/dict", "Dict", [key, value] ->
       DictType(resolve(scope, key), resolve(scope, value))
+    "brazier/async", "Async", [value, error] ->
+      AsyncType(value: resolve(scope, value), error: resolve(scope, error))
     _, _, _ ->
       case set.contains(scope.known, path) {
         True -> user_type(path, name, parameters)
@@ -380,6 +384,11 @@ fn expand(
           )
         TupleType(elements) ->
           TupleType(list.map(elements, expand(_, aliases, depth + 1)))
+        AsyncType(value:, error:) ->
+          AsyncType(
+            value: expand(value, aliases, depth + 1),
+            error: expand(error, aliases, depth + 1),
+          )
         IntType | FloatType | BoolType | StringType | UnsupportedType(_) ->
           type_
       }
@@ -399,6 +408,8 @@ pub fn describe(type_: FieldType) -> String {
       "Dict(" <> describe(key) <> ", " <> describe(value) <> ")"
     TupleType(elements) ->
       "#(" <> string.join(list.map(elements, describe), ", ") <> ")"
+    AsyncType(value:, error:) ->
+      "Async(" <> describe(value) <> ", " <> describe(error) <> ")"
     NamedType(module:, name:) -> qualified_name(module, name)
     UnsupportedType(reason) -> "<unsupported: " <> reason <> ">"
   }
@@ -416,6 +427,8 @@ pub fn named_types(type_: FieldType) -> List(#(String, String)) {
     OptionType(inner) | ListType(inner) -> named_types(inner)
     DictType(key, value) -> list.append(named_types(key), named_types(value))
     TupleType(elements) -> list.flat_map(elements, named_types)
+    AsyncType(value:, error:) ->
+      list.append(named_types(value), named_types(error))
     IntType | FloatType | BoolType | StringType | UnsupportedType(_) -> []
   }
 }
@@ -429,6 +442,10 @@ pub fn unsupported_reason(type_: FieldType) -> Result(String, Nil) {
     DictType(key, value) ->
       result.lazy_or(unsupported_reason(key), fn() { unsupported_reason(value) })
     TupleType(elements) -> list.find_map(elements, unsupported_reason)
+    AsyncType(value:, error:) ->
+      result.lazy_or(unsupported_reason(value), fn() {
+        unsupported_reason(error)
+      })
     IntType | FloatType | BoolType | StringType | NamedType(..) -> Error(Nil)
   }
 }

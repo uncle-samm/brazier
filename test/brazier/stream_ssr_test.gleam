@@ -4,6 +4,7 @@
 //// crashes the render.
 
 import brazier/attribute
+import brazier/connection
 import brazier/effect.{type Effect}
 import brazier/element.{type Element}
 import brazier/event
@@ -118,6 +119,7 @@ fn config(
     secret_key: "test-secret-key-at-least-32-chars-long!!",
     head_html: None,
     dev_mode: False,
+    connection: connection.default_config(),
     recovery_encoder: None,
     stream_limits: stream_window.default_limits(),
     stream_names: ["log"],

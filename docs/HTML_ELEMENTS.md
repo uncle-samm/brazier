@@ -146,7 +146,7 @@ a user controls. Its counterpart for an `<iframe>` document is
 - `attributeName` with a value containing `href`, which would let an SVG
   animation rewrite a link after the URL policy checked it (see
   [SVG.md](SVG.md#animation));
-- a `data-brazier-*` name, except the four below that are app API. Brazier's
+- a `data-brazier-*` name, except the ones below that are app API. Brazier's
   client reads these names and only the render sets them:
   `data-brazier-key` (use `element.keyed`), `data-brazier-stream` (use
   `stream.render`), `data-brazier-on-<event>` and
@@ -173,6 +173,9 @@ The `data-brazier-*` names that are app API:
 | `data-brazier-hook-watch` | `attribute.watch(names)` |
 | `data-brazier-preserve-children` | `attribute.ignore_updates()` |
 | `data-brazier-ignore-attributes` | `attribute.ignore_attributes(names)` |
+| `data-brazier-online-only` | `attribute.online_only()` (see [LOADING.md](LOADING.md)) |
+| `data-brazier-disable-while-loading` | `attribute.disable_while_loading()` |
+| `data-brazier-loading-text` | `attribute.loading_text(text)` |
 | `data-brazier-external` | `attribute.data("brazier-external", "")` on a link the client must not navigate itself (see [ROUTING.md](ROUTING.md#links)) |
 
 **`attribute.unsafe_srcdoc(html)`** gives an `<iframe>` a whole document.

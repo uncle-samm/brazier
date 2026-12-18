@@ -756,3 +756,133 @@ fn do_str_contains(haystack: String, needle: String) -> Bool
 
 @external(erlang, "brazier_test_ffi", "unique_ref")
 fn unique_ref() -> String
+
+// --- async-state-hidden ---
+
+fn async_view(imports: String, arms: String) -> List(lint.Violation) {
+  lint.lint_source("examples/app/src/app.gleam", imports <> "
+pub fn view(report) {
+  case report {
+" <> arms <> "
+  }
+}
+")
+}
+
+const async_imports =
+  "import brazier/async
+import brazier/element
+import brazier/html
+"
+
+pub fn an_async_state_rendered_as_nothing_is_flagged_test() {
+  let violations =
+    async_view(
+      async_imports,
+      "    async.Loading -> element.none()
+    async.Failed(_) -> element.none()
+    async.NotAsked -> element.none()
+    async.Ready(r) | async.Refreshing(r) -> html.text(r)",
+    )
+  let assert [loading, failed] = violations
+  assert loading.rule == "async-state-hidden"
+  assert str_contains(loading.message, "state Loading.")
+  assert str_contains(loading.message, "`view`")
+  assert str_contains(failed.message, "state Failed.")
+}
+
+pub fn a_catch_all_that_hides_async_states_is_flagged_test() {
+  let assert [both] =
+    async_view(
+      async_imports,
+      "    async.Ready(r) -> html.text(r)
+    _ -> element.none()",
+    )
+  assert str_contains(both.message, "state Loading and Failed.")
+  // It names only the state no other arm handles.
+  let assert [one] =
+    async_view(
+      async_imports,
+      "    async.Ready(r) -> html.text(r)
+    async.Loading -> html.text(\"Loading\")
+    _other -> element.none()",
+    )
+  assert str_contains(one.message, "state Failed.")
+}
+
+pub fn async_arms_that_only_seem_to_show_a_state_are_flagged_test() {
+  // Beside a catch-all, as a block, and behind a guard that can be false.
+  let assert [beside] =
+    async_view(
+      async_imports,
+      "    async.Ready(r) -> html.text(r)
+    async.Loading | _ -> element.none()",
+    )
+  assert str_contains(beside.message, "state Loading and Failed.")
+  let assert [block] =
+    async_view(
+      async_imports,
+      "    async.Failed(_) -> { element.none() }
+    _ -> html.text(\"Loading\")",
+    )
+  assert str_contains(block.message, "state Failed.")
+  let assert [guarded] =
+    async_view(
+      async_imports,
+      "    async.Failed(reason) -> html.text(reason)
+    async.Loading if slow -> html.text(\"Loading\")
+    _ -> element.none()",
+    )
+  assert str_contains(guarded.message, "state Loading.")
+}
+
+pub fn async_names_follow_the_imports_test() {
+  let assert [_aliased] =
+    async_view(
+      "import brazier/async as a\nimport brazier/element as e\nimport brazier/html\n",
+      "    a.Loading -> e.none()\n    _ -> html.text(\"\")",
+    )
+  let assert [_unqualified] =
+    async_view(
+      "import brazier/async.{Loading as Busy}\nimport brazier/element.{none}\nimport brazier/html\n",
+      "    Busy -> none()\n    _ -> html.text(\"\")",
+    )
+}
+
+pub fn cases_that_show_every_async_state_are_clean_test() {
+  let assert [] =
+    async_view(
+      async_imports,
+      "    async.NotAsked -> element.none()
+    async.Loading -> html.text(\"Loading\")
+    async.Failed(reason) -> html.text(reason)
+    async.Ready(r) | async.Refreshing(r) -> html.text(r)",
+    )
+  // A catch-all that shows something, and one with nothing left to hide.
+  let assert [] =
+    async_view(
+      async_imports,
+      "    async.Ready(r) -> html.text(r)
+    _ -> html.text(\"...\")",
+    )
+  let assert [] =
+    async_view(
+      async_imports,
+      "    async.Loading -> html.text(\"Loading\")
+    async.Failed(reason) -> html.text(reason)
+    _ -> element.none()",
+    )
+  // Another type's `Loading`, and a file without `brazier/async`.
+  let assert [] =
+    async_view(
+      async_imports,
+      "    Loading -> element.none()
+    _ -> element.none()",
+    )
+  let assert [] =
+    async_view(
+      "import brazier/element\nimport app/async\n",
+      "    async.Loading -> element.none()
+    _ -> element.none()",
+    )
+}

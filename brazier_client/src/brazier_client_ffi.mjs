@@ -36,6 +36,12 @@
 // in the model; each rendered container follows its store, item by item,
 // and a frame that does not fit a store closes the socket with 4000
 // `stream fault` to reconnect and refill the stores.
+//
+// Loading states (docs/LOADING.md): the runtime tells the page what it is
+// waiting for. <html> carries data-brazier-connection, data-brazier-pending
+// and data-brazier-navigating, and the element whose event the server has not
+// acknowledged carries data-brazier-loading and aria-busy. See the sections
+// "=== Connection state ===" and "=== In flight ===".
 
 import {
   applyOps,
@@ -59,6 +65,14 @@ import {
   RELOAD_HISTORY_KEY,
   RELOAD_WINDOW_MS,
 } from "./brazier_client/patch.mjs";
+import {
+  CONNECTION_DEFAULTS,
+  connectionStateOf,
+  isAway,
+  parseConnectionConfig,
+  quickReconnectDelayMs,
+  reconnectPace,
+} from "./brazier_client/connection.mjs";
 import { applyEntry, applyEntryInPlace, decodeStreams, stepCounts } from "./brazier_client/stream.mjs";
 
 // === Generated entry ===
@@ -106,9 +120,35 @@ const BUILD_ID =
 
 // === Connection state ===
 let ws = null;
+// The settings the server rendered on the app root, read once at boot.
+let connectionConfig = CONNECTION_DEFAULTS;
 let heartbeatTimer = null;
 let lastHeartbeatAt = null;
-const HEARTBEAT_INTERVAL_MS = 30000;
+// Runs while a heartbeat waits for an answer. Any frame from the server is
+// one; when none comes the socket is dead, whatever the browser says of it
+// (dropSocket).
+let heartbeatAnswerTimer = null;
+// Before the first model_sync of a connection the answer may wait behind a
+// big model on a slow network, so a heartbeat waits at least this long.
+const HEARTBEAT_TIMEOUT_BEFORE_SYNC_MS = 30000;
+// When the server was last heard from, on the performance clock.
+let lastHeardAt = 0;
+// An event written, or a page coming back into view, after this long without
+// a word from the server asks for a heartbeat at once, so a dead socket is
+// found while the user waits and not at the next interval.
+const SILENCE_BEFORE_PROBE_MS = 5000;
+// Closes a socket that does not open in time.
+let connectTimer = null;
+// Runs until the next try to connect; null while there is a socket.
+let reconnectTimer = null;
+// Runs from the loss of a connection for quiet_ms; then quietOver is true
+// until a model_sync, and the page shows that it is disconnected.
+let quietTimer = null;
+let quietOver = false;
+// What the page shows: data-brazier-connection on <html>, null before boot.
+let shownConnection = null;
+// Set by showFatalError: nothing reconnects after it.
+let gaveUp = false;
 let reconnectAttempts = 0;
 // Consecutive sockets that closed without ever opening. A browser does not
 // expose the HTTP status of a refused upgrade, so an upgrade the server or
@@ -144,8 +184,16 @@ let currentModelVersion = 0;
 // The highest event or navigation clock the server has acknowledged on this
 // connection.
 let latestAckClock = 0;
+// The same, with the frames whose model is held (shouldHoldServerState) and
+// so is not applied yet: what the server has handled, shown or not.
+let heardAckClock = 0;
 // The highest event clock written to the current socket.
 let writtenEventClock = 0;
+// The highest clock, of an event or a navigation, written to the current
+// socket. A request_sync carries it: the server handles a connection's
+// messages in order, so its answer settles every clock up to that one, and
+// what the answer does not acknowledge was refused (handleSynced).
+let writtenClock = 0;
 const TRACE_LIMIT = 400;
 const traceBuffer = [];
 const hookRegistry = new Map();
@@ -208,11 +256,12 @@ let predicted = false;
 // does not acknowledge it is held back so the prediction is not undone.
 let pendingModelEventClock = 0;
 
-// Pre-hydration events: { name, targets, snapshot }.
+// Pre-hydration events: { name, targets, snapshot }. The entry is also the
+// token its loading marks are held by.
 const MAX_PENDING_EARLY_EVENTS = 50;
 let pendingEarlyEvents = [];
 
-// Debounced messages by handlerKey: { name, id, msg, seq, timer }.
+// Debounced messages by handlerKey: { name, id, msg, origin, seq, timer }.
 const debounced = new Map();
 let debounceSeq = 0;
 // Time of the last dispatched throttled event by handlerKey.
@@ -280,6 +329,12 @@ function ensureBrazierDebug() {
 function ensureHookRegistry() {
   window.brazierClient = window.brazierClient || {};
   window.brazierClient.registerHook = registerHook;
+  window.brazierClient.connection = () => ({
+    state: shownConnection,
+    pending: pendingCount(),
+    navigating: isNavigating(),
+  });
+  window.brazierClient.reconnect = reconnectNow;
   // Hooks a script registered before the client booted, in any order with
   // the bundle: `(window.brazierHooks = window.brazierHooks || []).push([name,
   // hook])`. Each is registered now, and a push after boot registers at
@@ -374,6 +429,8 @@ function boot() {
   ensureBrazierDebug();
   ensureHookRegistry();
   setAppRoot(root);
+  connectionConfig = parseConnectionConfig(root.getAttribute("data-brazier-connection-config"));
+  showConnectionState();
   pageDevBuild = root.getAttribute("data-brazier-dev-build");
   if (!visibilityListenerBound) {
     visibilityListenerBound = true;
@@ -383,6 +440,22 @@ function boot() {
         serverFlushRafId = null;
         scheduleServerFlush();
       }
+      if (document.visibilityState === "visible") wakeConnection("visible");
+    });
+    window.addEventListener("focus", () => wakeConnection("focus"));
+    window.addEventListener("online", () => {
+      showConnectionState();
+      wakeConnection("online");
+    });
+    window.addEventListener("offline", () => {
+      showConnectionState();
+      wakeConnection("offline");
+    });
+    // A page from the back-forward cache: its socket is closed or about to
+    // be, and the session moved on without it. LiveView reconnects here too
+    // (live_socket.ts, bindTopLevelEvents, pageshow).
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) reconnectNow();
     });
   }
   // Until the first render there is no handler table: listen for the events
@@ -460,11 +533,16 @@ function renderNow(server = false) {
   // without the view and its event names, which the node bench times; the
   // browser bench reads it (test_all_cdp.py, rows).
   mark("morph-start");
-  if (server && navigationRenderDue()) {
-    replaceRootChildren(appRoot, html);
-    settleNavigations();
-  } else {
-    morphInnerHTML(appRoot, html);
+  liftLoadingMarks();
+  try {
+    if (server && navigationRenderDue()) {
+      replaceRootChildren(appRoot, html);
+      settleNavigations();
+    } else {
+      morphInnerHTML(appRoot, html);
+    }
+  } finally {
+    applyLoadingMarks();
   }
   handlers = table;
   listenFor(eventNames);
@@ -602,15 +680,21 @@ function onDomEvent(event) {
   const target = event.target;
   if (!appRoot || !target || target === appRoot || !appRoot.contains(target)) return;
   const name = event.type;
-  const found = handlerTargets(name, target, event.bubbles);
+  let found = handlerTargets(name, target, event.bubbles);
   if (found.length === 0) return;
+  if (clientInitialized) {
+    // Ensure any coalesced server patch or stream update renders before handling
+    // a user interaction so handlers never run against stale closures or DOM.
+    flushServerRender();
+  }
+  for (const f of found) f.origin = originOf(name, f.el, event.submitter || null);
   if (!clientInitialized) {
-    enqueueEarlyEvent(name, event, found);
+    found = admittedTargets(name, event, found);
+    if (found.length > 0) enqueueEarlyEvent(name, event, found);
     return;
   }
-  // Ensure any coalesced server patch or stream update renders before handling
-  // a user interaction so handlers never run against stale closures or DOM.
-  flushServerRender();
+  found = admittedTargets(name, event, found);
+  if (found.length === 0) return;
   assertRendered("a " + name + " event");
   runHandlers(name, event, found, event, false);
   renderIfDispatched();
@@ -663,10 +747,10 @@ function runHandlers(name, payload, targets, domEvent, replay) {
     } else {
       if (throttleMs > 0) throttled.set(key, performance.now());
       if (debounceMs > 0) {
-        scheduleDebounced(name, id, key, decoded[0], debounceMs);
+        scheduleDebounced(name, id, key, decoded[0], debounceMs, target.origin);
       } else {
         flushDebounced();
-        dispatchMsg(name, id, decoded[0]);
+        dispatchMsg(name, id, decoded[0], target.origin);
       }
     }
     if (stopPropagation) return;
@@ -688,15 +772,15 @@ function attachFormData(event) {
 
 // `key` is the handler's handlerKey, so a debounce is per item inside a
 // stream.
-function scheduleDebounced(name, id, key, msg, ms) {
+function scheduleDebounced(name, id, key, msg, ms, origin) {
   const existing = debounced.get(key);
   if (existing) clearTimeout(existing.timer);
-  const entry = { name, id, msg, seq: ++debounceSeq, timer: null };
+  const entry = { name, id, msg, origin, seq: ++debounceSeq, timer: null };
   entry.timer = setTimeout(() => {
     debounced.delete(key);
     flushServerRender();
     assertRendered("a debounced " + name + " message");
-    dispatchMsg(name, id, msg);
+    dispatchMsg(name, id, msg, origin);
     renderIfDispatched();
   }, ms);
   debounced.set(key, entry);
@@ -710,16 +794,22 @@ function flushDebounced() {
   debounced.clear();
   for (const entry of entries) {
     clearTimeout(entry.timer);
-    dispatchMsg(entry.name, entry.id, entry.msg);
+    dispatchMsg(entry.name, entry.id, entry.msg, entry.origin);
   }
   trace("event.debounce_flush", { count: entries.length });
 }
 
 // Apply a decoded Msg in the browser and forward it to the server unless the
-// Local layer handled it.
-function dispatchMsg(name, id, msg) {
+// Local layer handled it. `origin` is what the event came from (originOf).
+function dispatchMsg(name, id, msg, origin) {
   if (clientFailed) {
     console.error("[brazier] " + name + " event dropped: the client stopped after an earlier crash. Reload the page.");
+    return;
+  }
+  // A debounced message was admitted when its event fired; the connection
+  // may have been lost since.
+  if (origin.onlineOnly && isAway(shownConnection)) {
+    refuseOnlineOnly(name, origin.el);
     return;
   }
   let forward;
@@ -756,14 +846,17 @@ function dispatchMsg(name, id, msg) {
     return;
   }
   const clock = ++eventClock;
-  const queued = send({
-    type: "event",
-    name,
-    handler_id: id,
-    data: app.encode_msg(msg),
-    target_path: id,
-    clock,
-  });
+  const queued = sendTracked(
+    {
+      type: "event",
+      name,
+      handler_id: id,
+      data: app.encode_msg(msg),
+      target_path: id,
+      clock,
+    },
+    origin,
+  );
   // Only a queued event can be acknowledged, so only a queued event may hold
   // back server state while it is pending.
   if (queued && simple) pendingModelEventClock = Math.max(pendingModelEventClock, clock);
@@ -772,6 +865,10 @@ function dispatchMsg(name, id, msg) {
 // === Pre-hydration events ===
 
 function enqueueEarlyEvent(name, event, found) {
+  if (syncGaveUp || gaveUp) {
+    console.error("[brazier] " + name + " event dropped: the client stopped before the page was ready. Reload the page.");
+    return;
+  }
   if (found.some((f) => f.el.hasAttribute("data-brazier-prevent-" + name))) event.preventDefault();
   if (pendingEarlyEvents.length >= MAX_PENDING_EARLY_EVENTS) {
     console.error("[brazier] Early event queue full (" + MAX_PENDING_EARLY_EVENTS + "); " + name + " before the first model_sync was dropped");
@@ -780,8 +877,13 @@ function enqueueEarlyEvent(name, event, found) {
   }
   // An item's handler is replayed by (stream, key, id): the join may keep
   // the SSR node or remove the item, so the node itself is not kept.
-  const targets = found.map((f) => ({ el: null, id: f.id, stream: f.stream, key: f.key, item: null }));
-  pendingEarlyEvents.push({ name, targets, snapshot: snapshotEvent(event) });
+  const targets = found.map((f) => ({ el: null, id: f.id, stream: f.stream, key: f.key, item: null, origin: f.origin }));
+  const entry = { name, targets, snapshot: snapshotEvent(event) };
+  pendingEarlyEvents.push(entry);
+  // The page has no model yet to tell a message for the server from a local
+  // one, so every waiting event shows that it waits.
+  for (const f of found) markLoading(name, f.origin.marked, entry);
+  showPending();
   trace("early_event.enqueue", { name, size: pendingEarlyEvents.length });
 }
 
@@ -808,9 +910,12 @@ function flushPendingEarlyEvents() {
   pendingEarlyEvents = [];
   for (const entry of queued) {
     runHandlers(entry.name, entry.snapshot, entry.targets, null, true);
+    // Released after its messages are queued, which hold the marks from here.
+    releaseEarlyMarks(entry);
     // The next replayed event runs the handlers of the state this one left.
     renderIfDispatched();
   }
+  showPending();
   console.log("[brazier] Replayed " + queued.length + " event(s) from before hydration");
   trace("early_event.flush", { count: queued.length });
 }
@@ -869,7 +974,9 @@ function inputLocked() {
 // Decode an authoritative model (the parsed JSON value, never text) and
 // render it. Returns null on success or the reason it failed. Throws if the
 // app's code throws.
-function adoptAuthoritativeModel(modelValue) {
+// `server` is as for renderNow: false when the model is not news from the
+// server but the cached one, shown again (undoPrediction).
+function adoptAuthoritativeModel(modelValue, server = true) {
   const result = app.decode_model(modelValue);
   if (!result.isOk()) return "decode_model failed: " + String(result[0]);
   const model = result[0];
@@ -886,7 +993,7 @@ function adoptAuthoritativeModel(modelValue) {
     clientInitialized = true;
     console.log("[brazier] Client ready (from model_sync)");
   }
-  renderNow(true);
+  renderNow(server);
   return null;
 }
 
@@ -1123,13 +1230,15 @@ function withStreamMorph(fn) {
   autofocusQueue = [];
   hookTouched = [];
   morphFocused = focused;
+  liftLoadingMarks();
   let result;
   try {
     result = fn();
+    syncHooks(appRoot);
   } finally {
     morphFocused = null;
+    applyLoadingMarks();
   }
-  syncHooks(appRoot);
   restoreReplacedFocus(appRoot, focused, focusedTag, focusedName, focusedValue, selStart, selEnd, locked);
   focusAutofocused(appRoot);
   return result;
@@ -1507,6 +1616,7 @@ function socketUrl() {
 }
 
 function connect() {
+  reconnectTimer = null;
   if (reconnectStopped) {
     console.error("[brazier] Not connecting: the server refused this page's session. Reload the page to try again.");
     return;
@@ -1541,9 +1651,13 @@ function connect() {
   modelSynced = false;
   currentModelVersion = 0;
   latestAckClock = 0;
+  heardAckClock = 0;
   writtenEventClock = 0;
+  writtenClock = 0;
+  rateLimitedAt = 0;
   syncRequestInFlight = false;
   syncGaveUp = false;
+  showNavigating();
   consecutiveModelSyncFailures = 0;
   // The server counts its rate limit per connection, so a new socket starts
   // with a fresh budget. A queued request_sync is superseded by the join's
@@ -1556,8 +1670,16 @@ function connect() {
   const socket = new WebSocket(socketUrl());
   ws = socket;
   socketOpened = false;
+  connectTimer = setTimeout(() => {
+    connectTimer = null;
+    dropSocket(socket, "the socket did not open within " + connectionConfig.connect_timeout_ms + "ms");
+  }, connectionConfig.connect_timeout_ms);
+  showConnectionState();
   socket.onopen = () => {
     mark("ws-open");
+    clearTimeout(connectTimer);
+    connectTimer = null;
+    lastHeardAt = performance.now();
     socketOpened = true;
     unopenedCloses = 0;
     startHeartbeat(socket);
@@ -1594,12 +1716,16 @@ function handleClose(socket, e) {
   }
   clearPendingServerRender();
   stopHeartbeat();
+  clearTimeout(connectTimer);
+  connectTimer = null;
   socketJoined = false;
   readyForServerEvents = false;
   trace("ws.close", { code: e.code, reason: e.reason });
   const action = closeAction(e.code);
   if (action === "reload" || action === "navigate") {
     reconnectStopped = true;
+    clearTimeout(quietTimer);
+    quietTimer = null;
     reloadRefusedPage(e, action);
     return;
   }
@@ -1619,7 +1745,8 @@ function handleClose(socket, e) {
       console.warn("[brazier] WebSocket closed before opening (" + closed + "); reconnecting with backoff");
     }
   }
-  scheduleReconnect();
+  startQuietPeriod();
+  scheduleReconnect(e.code);
 }
 
 // The server refused this page's session (close 4400 to 4499): reload, so
@@ -1679,6 +1806,9 @@ function reloadRefusedPage(e, action) {
 function showFatalError(message) {
   if (!appRoot) throw new Error("[brazier] invariant violated: an error state without an app root");
   console.error("[brazier] " + message);
+  gaveUp = true;
+  showConnectionState();
+  abandonInFlight("the page cannot continue");
   appRoot.setAttribute("data-brazier-error", "");
   const notice = document.createElement("div");
   notice.setAttribute("role", "alert");
@@ -1690,11 +1820,20 @@ function showFatalError(message) {
 // Write one message to the socket. Returns false when it was not written.
 function writeSocket(socket, msg) {
   if (socket !== ws || socket.readyState !== WebSocket.OPEN) return false;
+  // A request_sync names the last clock written before it, and the server
+  // repeats it once it has answered (handleSynced).
+  const wire = msg.type === "request_sync" ? { ...msg, clock: writtenClock } : msg;
   try {
-    socket.send(JSON.stringify(msg));
+    socket.send(JSON.stringify(wire));
   } catch (e) {
     console.error("[brazier] WS send failed for " + msg.type + "; it stays queued:", e);
     return false;
+  }
+  if (msg.type === "event" || msg.type === "navigate") {
+    writtenClock = Math.max(writtenClock, eventClockOf(msg));
+    const entry = inFlight.get(msg.clock);
+    if (entry !== undefined) entry.socket = socket;
+    probeIfSilent(socket, msg.type);
   }
   if (msg.type === "event") {
     writtenEventClock = Math.max(writtenEventClock, eventClockOf(msg));
@@ -1778,19 +1917,136 @@ if (typeof window !== "undefined") {
   }
 }
 
+// === Connection state ===
+//
+// What the page knows of its connection, so that no app has to watch the
+// socket itself:
+//
+// - A lost connection is mended before it is shown. For quiet_ms the page
+//   keeps the state it had; then <html data-brazier-connection> says
+//   "reconnecting" or "offline" until a model_sync. LiveView delays its
+//   topbar, and Phoenix's phx-disconnected, for the same reason.
+// - A dead socket is found. A network that went away closes nothing: the
+//   browser reports the socket open until TCP gives up, minutes later. The
+//   heartbeat needs an answer in heartbeat_timeout_ms, as Phoenix's
+//   heartbeatTimeout does (assets/js/phoenix/socket.js), and the socket is
+//   then given up without waiting for a close handshake nobody answers.
+// - A page somebody looks at does not wait: coming back into view or online
+//   tries at once.
+
+function showConnectionState() {
+  const next = connectionStateOf({
+    failed: gaveUp || syncGaveUp,
+    synced: readyForServerEvents,
+    quietOver,
+    // Only an explicit false is offline; true says no more than that there
+    // is some network.
+    online: navigator.onLine !== false,
+    shown: shownConnection === null ? "connecting" : shownConnection,
+  });
+  if (next === shownConnection) return;
+  const previous = shownConnection;
+  shownConnection = next;
+  document.documentElement.setAttribute("data-brazier-connection", next);
+  console.log("[brazier] Connection: " + next + (previous === null ? "" : " (was " + previous + ")"));
+  trace("connection", { state: next, previous });
+  liftAwayMarks();
+  applyAwayMarks();
+  window.dispatchEvent(new CustomEvent("brazier:connection", { detail: { state: next, previous } }));
+}
+
+// The connection is lost: show it once quiet_ms passed without a new one. A
+// failed try within a loss does not start the period again.
+function startQuietPeriod() {
+  if (quietTimer !== null || quietOver) return;
+  quietTimer = setTimeout(() => {
+    quietTimer = null;
+    quietOver = true;
+    showConnectionState();
+    refuseWaitingOnlineOnly();
+  }, connectionConfig.quiet_ms);
+}
+
+function endQuietPeriod() {
+  clearTimeout(quietTimer);
+  quietTimer = null;
+  quietOver = false;
+}
+
+// Give up on a socket that does not answer. Its own close event may come
+// only when the browser's close handshake times out, so it is treated as
+// closed now, the way a browser reports a lost connection (1006), and what
+// it still says is ignored.
+function dropSocket(socket, why) {
+  if (socket !== ws) throw new Error("[brazier] invariant violated: dropping a socket that was replaced");
+  console.warn("[brazier] Giving up on the WebSocket: " + why);
+  trace("ws.drop", { why, readyState: socket.readyState });
+  const ignore = () => {};
+  socket.onopen = ignore;
+  socket.onmessage = ignore;
+  socket.onclose = ignore;
+  socket.onerror = ignore;
+  socket.close(4000, "client gave up");
+  handleClose(socket, { code: 1006, reason: why });
+}
+
+// Connect now: instead of the wait for the next try, or in place of the
+// socket there is. Also window.brazierClient.reconnect, for a "Try again"
+// button.
+function reconnectNow() {
+  if (ws === null) {
+    console.warn("[brazier] reconnect ignored: the page has not connected yet");
+    return;
+  }
+  if (reconnectStopped || gaveUp) {
+    console.error("[brazier] reconnect ignored: the server refused this page's session. Reload the page to try again.");
+    return;
+  }
+  if (reconnectTimer === null) dropSocket(ws, "a new connection was asked for");
+  clearTimeout(reconnectTimer);
+  connect();
+}
+
+// The page is looked at again, or the network changed: try now if a try is
+// waiting, else ask whether the socket is still alive.
+function wakeConnection(reason) {
+  if (ws === null || reconnectStopped) return;
+  trace("ws.wake", { reason, waiting: reconnectTimer !== null });
+  if (reconnectTimer === null) {
+    probeIfSilent(ws, reason);
+  } else if (reason !== "offline") {
+    clearTimeout(reconnectTimer);
+    connect();
+  }
+}
+
 function startHeartbeat(socket) {
   stopHeartbeat();
-  heartbeatTimer = setInterval(() => sendHeartbeat(socket), HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer = setInterval(() => sendHeartbeat(socket), connectionConfig.heartbeat_ms);
 }
 
 // Heartbeats are never queued: a queued burst would exceed the server's limit
-// of 2 per second, and a closed socket has nothing to keep alive.
+// of 2 per second, and a closed socket has nothing to keep alive. The
+// deadline runs for a closing socket too: the close handshake needs an answer
+// as well, and over a dead network the browser waits for it for a long time.
 function sendHeartbeat(socket) {
+  if (heartbeatAnswerTimer !== null) {
+    trace("heartbeat.unanswered", { readyState: socket.readyState });
+    return;
+  }
   const now = performance.now();
   if (!heartbeatAllowed(lastHeartbeatAt, now)) {
     console.warn("[brazier] Heartbeat skipped: the previous one was sent under 500ms ago");
     return;
   }
+  const open = socket.readyState === WebSocket.OPEN;
+  const wait = readyForServerEvents || !open
+    ? connectionConfig.heartbeat_timeout_ms
+    : Math.max(connectionConfig.heartbeat_timeout_ms, HEARTBEAT_TIMEOUT_BEFORE_SYNC_MS);
+  heartbeatAnswerTimer = setTimeout(() => {
+    heartbeatAnswerTimer = null;
+    dropSocket(socket, (open ? "no answer to a heartbeat within " : "still closing after ") + wait + "ms");
+  }, wait);
   if (writeSocket(socket, { type: "heartbeat" })) {
     lastHeartbeatAt = now;
   } else {
@@ -1798,18 +2054,345 @@ function sendHeartbeat(socket) {
   }
 }
 
+function heartbeatAnswered() {
+  clearTimeout(heartbeatAnswerTimer);
+  heartbeatAnswerTimer = null;
+}
+
+// Ask for a sign of life when the server has been silent for a while.
+function probeIfSilent(socket, reason) {
+  const now = performance.now();
+  // A socket that is being opened has its own deadline.
+  if (socket.readyState === WebSocket.CONNECTING || heartbeatAnswerTimer !== null) return;
+  if (now - lastHeardAt < SILENCE_BEFORE_PROBE_MS || !heartbeatAllowed(lastHeartbeatAt, now)) return;
+  trace("heartbeat.probe", { reason, silentMs: now - lastHeardAt });
+  sendHeartbeat(socket);
+}
+
 function stopHeartbeat() {
+  heartbeatAnswered();
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
 }
 
-function scheduleReconnect() {
-  const delay = reconnectDelayMs(reconnectAttempts, Math.random());
+// `code` is the close code of the socket that was lost (reconnectPace).
+function scheduleReconnect(code) {
+  const pace = reconnectPace(code, document.visibilityState === "hidden");
+  const delay = pace === "quick"
+    ? quickReconnectDelayMs(reconnectAttempts, Math.random(), connectionConfig)
+    : reconnectDelayMs(reconnectAttempts, Math.random());
   reconnectAttempts++;
   console.log("[brazier] Reconnect attempt " + reconnectAttempts + " in " + delay + "ms");
-  setTimeout(connect, delay);
+  trace("ws.reconnect_scheduled", { pace, delay, attempt: reconnectAttempts });
+  reconnectTimer = setTimeout(connect, delay);
+}
+
+// === In flight ===
+//
+// What the client sent, or is about to, and the server has not answered: one
+// entry for each event and navigation, by clock. An entry ends when a frame
+// whose ack_clock covers it is on the page, never on a timer, so a mark is
+// neither gone before the outcome shows nor left behind after it. This is
+// LiveView's ref (assets/js/phoenix_live_view/view.js, putRef and undoRefs):
+// elements an event locked are unlocked by the reply that carries its ref.
+//
+// An entry is { name, marked, onlineOnly, el, socket }: the elements that
+// show it, the element it came from, and the socket it was written to, null
+// while it is queued. An event written to a socket that was lost is never
+// acknowledged; the next connection's model is its outcome.
+const inFlight = new Map();
+// Element -> its mark: { name, tokens, text, children, timer, aria }, tokens
+// being the clocks (or early events) it waits for.
+const loadingMarks = new Map();
+// The events that mark the element they came from. Typing, focus, scrolling
+// and pointer moves do not: they come many at a time, and an input that says
+// it is busy on every key would flicker.
+const MARKED_EVENTS = new Set(["click", "dblclick", "submit", "change"]);
+// An answer within this time does not flash the loading text.
+const LOADING_TEXT_DELAY_MS = 150;
+// Online-only element -> the aria-disabled the view gave it, while the page
+// shows that it is disconnected and the element's events are refused.
+const awayMarks = new Map();
+const LOADING_TEXT_REFUSED_TAGS = new Set(["FORM", "INPUT", "SELECT", "TEXTAREA"]);
+
+function pendingCount() {
+  return inFlight.size + pendingEarlyEvents.length;
+}
+
+function showPending() {
+  const html = document.documentElement;
+  const count = pendingCount();
+  if (count === 0) html.removeAttribute("data-brazier-pending");
+  else html.setAttribute("data-brazier-pending", String(count));
+}
+
+// Whether a navigation waits for its page. Once the client gave up none will
+// come.
+function isNavigating() {
+  return unrenderedNavigations.length > 0 && !syncGaveUp && !gaveUp;
+}
+
+function showNavigating() {
+  const html = document.documentElement;
+  if (!isNavigating()) html.removeAttribute("data-brazier-navigating");
+  else html.setAttribute("data-brazier-navigating", "");
+}
+
+// What an event came from: `el`, the element with the handler, the elements
+// that show the wait (the form and the button that submitted it), and
+// whether the event may only be sent while connected, which
+// data-brazier-online-only on any of them or around them says.
+function originOf(name, el, submitter) {
+  const marked = [];
+  if (MARKED_EVENTS.has(name)) {
+    marked.push(el);
+    if (submitter !== null && submitter !== el) marked.push(submitter);
+  }
+  return { el, marked, onlineOnly: isOnlineOnly(el) || (submitter !== null && isOnlineOnly(submitter)) };
+}
+
+function isOnlineOnly(el) {
+  for (let node = el; node && node !== appRoot; node = parentNodeOf(node)) {
+    if (nodeTypeOf(node) === 1 && hasAttr(node, "data-brazier-online-only")) return true;
+  }
+  return false;
+}
+
+// The targets of a live event whose handlers may run. One is refused while
+// it waits for an earlier event (data-brazier-disable-while-loading), or
+// when it is online-only and the page shows that it is disconnected. Like
+// the click on a disabled button, a refused event goes no further: not to
+// the handlers around it, and not to the browser (a form's own submit).
+function admittedTargets(name, event, found) {
+  for (let i = 0; i < found.length; i++) {
+    const origin = found[i].origin;
+    const waiting = origin.marked.some((el) => loadingMarks.has(el) && hasAttr(el, "data-brazier-disable-while-loading"));
+    const away = origin.onlineOnly && isAway(shownConnection);
+    if (!waiting && !away) continue;
+    event.preventDefault();
+    if (waiting) trace("event.refused_while_loading", { name, id: found[i].id });
+    else refuseOnlineOnly(name, origin.el);
+    return found.slice(0, i);
+  }
+  return found;
+}
+
+// Tell the page that an online-only event was not sent.
+function refuseOnlineOnly(name, el) {
+  console.warn("[brazier] " + name + " event not sent: its element is online-only and the connection is " + shownConnection);
+  trace("event.refused_online_only", { name, connection: shownConnection });
+  dispatchEventFn.call(el, new CustomEvent("brazier:refused", { bubbles: true, detail: { event: name, connection: shownConnection } }));
+}
+
+// The quiet period is over and nothing replaced the connection: the
+// online-only events that waited for one are not sent later, when the user
+// no longer expects them.
+function refuseWaitingOnlineOnly() {
+  for (const { name, el } of dropWaitingOnlineOnly()) refuseOnlineOnly(name, el);
+}
+
+// Take the waiting online-only events out; the caller tells the page
+// (refuseOnlineOnly) once its own state is settled.
+function dropWaitingOnlineOnly() {
+  const refused = [];
+  for (const [key, entry] of debounced) {
+    if (!entry.origin.onlineOnly) continue;
+    clearTimeout(entry.timer);
+    debounced.delete(key);
+    refused.push({ name: entry.name, el: entry.origin.el });
+  }
+  pendingEarlyEvents = pendingEarlyEvents.filter((entry) => {
+    const target = entry.targets.find((t) => t.origin.onlineOnly);
+    if (target === undefined) return true;
+    releaseEarlyMarks(entry);
+    refused.push({ name: entry.name, el: target.origin.el });
+    return false;
+  });
+  const clocks = new Set();
+  for (const [clock, entry] of inFlight) {
+    if (entry.socket !== null || !entry.onlineOnly) continue;
+    clocks.add(clock);
+    releaseEntry(clock, entry);
+    refused.push(entry);
+  }
+  if (clocks.size > 0) {
+    const removed = outbound.removeWhere((msg) => msg.type === "event" && clocks.has(msg.clock));
+    if (removed !== clocks.size) {
+      throw new Error("[brazier] invariant violated: " + clocks.size + " online-only events wait, " + removed + " were in the queue");
+    }
+    if (simple) undoPrediction();
+  }
+  showPending();
+  return refused;
+}
+
+// Events of a `simple` app left the queue unsent, so the page must not show
+// what they would have done: back to the server's last model, unless other
+// events still wait, whose acknowledgement brings it.
+function undoPrediction() {
+  pendingModelEventClock = queuedEventClock();
+  if (pendingModelEventClock > 0 || clientModelJson === null) return;
+  predicted = false;
+  const failure = adoptAuthoritativeModel(clientModelJson, false);
+  if (failure !== null) throw new Error("[brazier] invariant violated: the cached model no longer decodes: " + failure);
+}
+
+// Queue a message that has a clock and hold its marks until the server
+// answered it. Returns false when the queue refused it.
+function sendTracked(msg, origin) {
+  // Once the client gave up no frame can end an entry.
+  if (syncGaveUp || gaveUp) return send(msg);
+  const name = msg.type === "navigate" ? "navigate" : msg.name;
+  const entry = { name, marked: origin.marked, onlineOnly: origin.onlineOnly, el: origin.el, socket: null };
+  // Before the send, which may write it at once (writeSocket).
+  inFlight.set(msg.clock, entry);
+  const queued = send(msg);
+  if (queued) markLoading(name, origin.marked, msg.clock);
+  else inFlight.delete(msg.clock);
+  showPending();
+  return queued;
+}
+
+// End every entry the page now shows the outcome of: those `ackClock`
+// covers, and those of an earlier socket.
+function releaseInFlight(ackClock) {
+  if (inFlight.size === 0) return;
+  for (const [clock, entry] of inFlight) {
+    if (entry.socket === null || (entry.socket === ws && clock > ackClock)) continue;
+    releaseEntry(clock, entry);
+  }
+  showPending();
+}
+
+function releaseEntry(clock, entry) {
+  inFlight.delete(clock);
+  releaseLoading(entry.marked, clock);
+}
+
+function releaseEarlyMarks(entry) {
+  for (const target of entry.targets) releaseLoading(target.origin.marked, entry);
+}
+
+// Nothing will answer any more: no element may go on saying it loads.
+function abandonInFlight(why) {
+  // Another connection may still come (syncGaveUp), too late for these.
+  const refused = dropWaitingOnlineOnly();
+  const count = pendingCount();
+  for (const [clock, entry] of inFlight) releaseEntry(clock, entry);
+  for (const entry of pendingEarlyEvents) releaseEarlyMarks(entry);
+  pendingEarlyEvents = [];
+  unrenderedNavigations = [];
+  pendingNavigationScroll = null;
+  showPending();
+  showNavigating();
+  if (count > 0) console.error("[brazier] " + count + " event(s) have no answer: " + why);
+  for (const { name, el } of refused) refuseOnlineOnly(name, el);
+}
+
+// Mark `els` as waiting for `token`. Their own attributes are set over what
+// the view rendered, so every morph runs without them (liftLoadingMarks).
+function markLoading(name, els, token) {
+  liftAwayMarks();
+  for (const el of els) {
+    let mark = loadingMarks.get(el);
+    if (mark === undefined) {
+      mark = { name, tokens: new Set(), text: false, children: null, timer: null, aria: null };
+      loadingMarks.set(el, mark);
+      if (hasAttr(el, "data-brazier-loading-text")) {
+        mark.timer = setTimeout(() => {
+          mark.timer = null;
+          mark.text = true;
+          applyMark(el, mark);
+        }, LOADING_TEXT_DELAY_MS);
+      }
+    }
+    mark.name = name;
+    mark.tokens.add(token);
+    applyMark(el, mark);
+  }
+  applyAwayMarks();
+}
+
+function releaseLoading(els, token) {
+  liftAwayMarks();
+  for (const el of els) {
+    const mark = loadingMarks.get(el);
+    if (mark === undefined || !mark.tokens.delete(token) || mark.tokens.size > 0) continue;
+    clearTimeout(mark.timer);
+    liftMark(el, mark);
+    removeAttr(el, "data-brazier-loading");
+    loadingMarks.delete(el);
+  }
+  applyAwayMarks();
+}
+
+function applyMark(el, mark) {
+  setAttr(el, "data-brazier-loading", mark.name);
+  if (mark.aria === null) {
+    mark.aria = [["aria-busy", getAttr(el, "aria-busy")]];
+    if (hasAttr(el, "data-brazier-disable-while-loading")) mark.aria.push(["aria-disabled", getAttr(el, "aria-disabled")]);
+    for (const [name] of mark.aria) setAttr(el, name, "true");
+  }
+  const text = mark.text ? getAttr(el, "data-brazier-loading-text") : null;
+  if (text === null || mark.children !== null) return;
+  if (LOADING_TEXT_REFUSED_TAGS.has(tagNameOf(el))) {
+    console.error("[brazier] loading_text has no effect on <" + tagNameOf(el).toLowerCase() + ">: put it on the button that submits the form");
+    mark.text = false;
+    return;
+  }
+  mark.children = Array.from(el.childNodes);
+  el.textContent = text;
+}
+
+// Give `el` back the attributes and children the view rendered.
+function liftMark(el, mark) {
+  if (mark.aria !== null) {
+    for (const [name, value] of mark.aria) {
+      if (value === null) removeAttr(el, name);
+      else setAttr(el, name, value);
+    }
+    mark.aria = null;
+  }
+  if (mark.children !== null) {
+    el.textContent = "";
+    for (const child of mark.children) el.appendChild(child);
+    mark.children = null;
+  }
+}
+
+// Every morph compares the page with the view's markup, and a hook sees its
+// element as the view rendered it, so the marks step aside for it.
+// data-brazier-loading itself stays: the morph keeps an attribute the view
+// never rendered.
+function liftLoadingMarks() {
+  liftAwayMarks();
+  for (const [el, mark] of loadingMarks) liftMark(el, mark);
+}
+
+function applyLoadingMarks() {
+  for (const [el, mark] of loadingMarks) applyMark(el, mark);
+  applyAwayMarks();
+}
+
+// Say on every online-only element that it does nothing while the page is
+// disconnected. These marks lie over the loading marks, which may set the
+// same attribute, so whoever changes those lifts these first.
+function applyAwayMarks() {
+  if (!isAway(shownConnection)) return;
+  for (const el of queryAll(appRoot, "[data-brazier-online-only]")) {
+    awayMarks.set(el, getAttr(el, "aria-disabled"));
+    setAttr(el, "aria-disabled", "true");
+  }
+}
+
+function liftAwayMarks() {
+  for (const [el, value] of awayMarks) {
+    if (value === null) removeAttr(el, "aria-disabled");
+    else setAttr(el, "aria-disabled", value);
+  }
+  awayMarks.clear();
 }
 
 // Test seam: queue a raw client message (JSON) as the runtime would. Every
@@ -1836,6 +2419,9 @@ export function ws_send(data) {
 // === Server messages ===
 
 function handleMessage(socket, raw) {
+  // Any frame shows that the server is there.
+  lastHeardAt = performance.now();
+  heartbeatAnswered();
   let msg;
   // A frame that is not JSON cannot be processed. It may have been a patch,
   // so the cached model can no longer be trusted: log it and resync.
@@ -1866,6 +2452,7 @@ function handleMessage(socket, raw) {
     case "navigate": handleServerNavigate(msg.path, msg.replace === true); break;
     case "hard_navigate": handleServerHardNavigate(msg.path); break;
     case "reload": console.log("[brazier] Hot reload: refreshing"); location.reload(); break;
+    case "synced": handleSynced(msg.clock); break;
     case "heartbeat_ack": break;
     case "error": handleServerError(msg.reason); break;
     case "title": handleServerTitle(msg.title); break;
@@ -1885,13 +2472,23 @@ function handleServerTitle(title) {
   trace("title", { title });
 }
 
+// The errors of src/brazier/transport.gleam for a message it refused before
+// the runtime saw it, which nothing acknowledges. Every other error is the
+// runtime's, whose events are acknowledged too.
+const UNACKNOWLEDGED_REFUSALS = new Set(["Rate limited", "Batch too large", "Invalid message", "Invalid event ops", "Invalid page path"]);
+// writtenClock when the last "Rate limited" arrived, or 0. What was refused
+// is at or before it, so an answer that covers it ends it (handleSynced).
+let rateLimitedAt = 0;
+
 function handleServerError(reason) {
   console.error("[brazier] Server error:", reason);
   trace("server_error", { reason });
-  if (reason === "Rate limited" || reason === "Batch too large") {
+  if (UNACKNOWLEDGED_REFUSALS.has(reason)) {
+    if (reason === "Rate limited") rateLimitedAt = writtenClock;
     // The server rejected a whole message, so the client may hold optimistic
-    // state the server never saw. The rejected message may have been our
-    // request_sync, so an in-flight request no longer counts.
+    // state the server never saw, and no ack will end the message's entry
+    // in flight. The rejected message may have been our request_sync, so an
+    // in-flight request no longer counts.
     syncRequestInFlight = false;
     requestFullSync("server_rejected: " + reason);
   }
@@ -1955,6 +2552,7 @@ function flushServerRender() {
   if (streamBatch.length > 0) {
     flushStreamDomBatch(streamBatch);
   }
+  if (!doModel) releaseInFlight(latestAckClock);
 
   if (doModel && modelSynced && clientModelJson !== null) {
     try {
@@ -1990,6 +2588,7 @@ function flushServerRender() {
       trace("patch", { version: patchMeta.version, ackClock: patchMeta.ackClock, ops: patchMeta.opsCount });
     }
     resolveNavigations();
+    releaseInFlight(latestAckClock);
     if (patchMeta !== null) {
       mark("patch-end");
       measure("patch", "patch-start", "patch-end");
@@ -2081,6 +2680,7 @@ function handleModelSync(model, version, ackClock) {
     modelSyncFailed(version, "invalid ack_clock " + JSON.stringify(ackClock));
     return;
   }
+  heardAckClock = Math.max(heardAckClock, ackClock);
   const verdict = classifyModelSync({ version: currentModelVersion, synced: modelSynced }, version);
   if (verdict === "invalid") {
     modelSyncFailed(version, "invalid version " + JSON.stringify(version));
@@ -2088,6 +2688,7 @@ function handleModelSync(model, version, ackClock) {
   }
   if (verdict === "stale") {
     trace("model_sync.stale", { version, currentModelVersion });
+    releaseInFlight(ackClock);
     return;
   }
   // A held model_sync is cached like a held patch; the connection is still
@@ -2126,10 +2727,38 @@ function handleModelSync(model, version, ackClock) {
   trace("model_sync", { version, ackClock });
   if (!held) resolveNavigations();
   readyForServerEvents = true;
+  syncGaveUp = false;
+  endQuietPeriod();
+  showConnectionState();
+  releaseInFlight(ackClock);
   flushPendingEarlyEvents();
   pumpOutbound();
   mark("model-sync-end");
   measure("model-sync", "model-sync-start", "model-sync-end");
+}
+
+// The server answered the request_sync written after `clock`: the model_sync
+// before this frame is the outcome of every event and navigation up to it,
+// acknowledged or refused. Which request a model_sync answers cannot be told
+// from the frame itself, since one can also come unasked or for an earlier
+// request, and would then end the wait of an event the server has not seen.
+function handleSynced(clock) {
+  if (!isWireClock(clock)) {
+    console.error("[brazier] Server synced frame has no valid clock:", clock);
+    return;
+  }
+  // The model_sync was not applied: the next request's answer settles these.
+  if (!modelSynced) {
+    trace("synced.unapplied", { clock });
+    return;
+  }
+  trace("synced", { clock, latestAckClock });
+  const again = rateLimitedAt > 0;
+  if (clock >= rateLimitedAt) rateLimitedAt = 0;
+  if (clock <= latestAckClock) return;
+  const refusedNavigation = takeRefusedNavigation(Math.max(heardAckClock, latestAckClock), clock, again);
+  handleAckPatch(currentModelVersion, clock);
+  if (refusedNavigation !== null) sendNavigate(currentPath(), refusedNavigation.hash, refusedNavigation.restore, null);
 }
 
 function modelSyncFailed(version, reason) {
@@ -2138,6 +2767,8 @@ function modelSyncFailed(version, reason) {
   if (consecutiveModelSyncFailures > MAX_MODEL_SYNC_RETRIES) {
     syncGaveUp = true;
     console.error("[brazier] model_sync v" + version + " failed " + consecutiveModelSyncFailures + " times in a row (" + reason + "). Client state is out of sync; no more resyncs on this connection. Reload the page to recover.");
+    showConnectionState();
+    abandonInFlight("the client cannot apply the server's model");
     return;
   }
   console.error("[brazier] model_sync v" + version + " could not be applied (" + reason + "); requesting resync " + consecutiveModelSyncFailures + "/" + MAX_MODEL_SYNC_RETRIES);
@@ -2197,12 +2828,16 @@ function handlePatch(ops, version, ackClock) {
     requestFullSync("patch_apply_failed");
     return;
   }
+  heardAckClock = Math.max(heardAckClock, ackClock);
   // A held patch still advances the cached authoritative model, so the
   // next patch builds on it; only adopting and rendering it waits.
   if (shouldHoldServerState(ackClock, "patch", version)) {
     if (pendingPatchMeta === null) clearMark("patch-start");
     clientModelJson = newModelJson;
     currentModelVersion = version;
+    // The prediction on the page is already the outcome of the events this
+    // frame acknowledges.
+    releaseInFlight(ackClock);
     return;
   }
   markServerAckApplied(ackClock);
@@ -2229,10 +2864,13 @@ function handleAckPatch(version, ackClock) {
   const wasLocked = inputLocked();
   markServerAckApplied(ackClock);
   trace("patch.ack", { version, ackClock });
-  if (hasPendingModelEvent()) return;
   // The page shows the cached model unless a prediction or a locked input
   // needs the re-render below.
-  if (!wasPending && !(wasLocked && !inputLocked())) {
+  const rerender = !hasPendingModelEvent() && (wasPending || (wasLocked && !inputLocked()));
+  // A render still to come releases what this frame acknowledges itself.
+  if (!rerender && !pendingServerModelRender && pendingStreamDom.length === 0) releaseInFlight(ackClock);
+  if (hasPendingModelEvent()) return;
+  if (!rerender) {
     if (!pendingServerModelRender) resolveNavigations();
     return;
   }
@@ -2377,10 +3015,12 @@ let unrenderedNavigations = [];
 // `restore` is the { x, y } the history entry saved (Back and Forward), or
 // null. The navigate takes its clock from the event counter, so the frame
 // that shows the new page is the first one acknowledging it.
-function sendNavigate(path, hash, restore) {
+// `link` is the link that was clicked, which shows that it waits, or null.
+function sendNavigate(path, hash, restore, link) {
   const clock = ++eventClock;
   const fragment = hash === "#" ? "" : hash;
-  if (!send({ type: "navigate", path, clock })) {
+  const origin = { el: link, marked: link === null ? [] : [link], onlineOnly: false };
+  if (!sendTracked({ type: "navigate", path, clock }, origin)) {
     // send() reported the full queue; the page will not change, so there is
     // nothing to replace or scroll for. A scroll pending for an earlier
     // navigation is dropped too: the URL is no longer that page's.
@@ -2388,6 +3028,7 @@ function sendNavigate(path, hash, restore) {
     return;
   }
   unrenderedNavigations.push(clock);
+  showNavigating();
   pendingNavigationScroll = { hash: fragment, clock, restore };
   trace("navigate.pending", { path, hash: fragment, clock, restore });
 }
@@ -2426,6 +3067,30 @@ function navigationRenderDue() {
 function settleNavigations() {
   if (unrenderedNavigations.length === 0) return;
   unrenderedNavigations = unrenderedNavigations.filter((clock) => clock > latestAckClock);
+  showNavigating();
+}
+
+// Take out the navigations the server refused: those written before the
+// answered request_sync that its model_sync did not acknowledge.
+// Returns the scroll { hash, restore } of one to send again (`again`: the
+// rate limit refused something since the last answer), or null. The
+// paced queue keeps a page within the rate limit, so the second try goes
+// through; a navigation refused for its path would be refused each time.
+function takeRefusedNavigation(ackClock, answersUpTo, again) {
+  const refused = unrenderedNavigations.filter((clock) => clock > ackClock && clock <= answersUpTo);
+  if (refused.length === 0) return null;
+  unrenderedNavigations = unrenderedNavigations.filter((clock) => !refused.includes(clock));
+  showNavigating();
+  if (unrenderedNavigations.length > 0) return null;
+  const scroll = pendingNavigationScroll;
+  pendingNavigationScroll = null;
+  if (!again) {
+    console.error("[brazier] The server refused the navigation to " + currentPath() + "; the page still shows the one before it");
+    return null;
+  }
+  console.warn("[brazier] The server refused the navigation to " + currentPath() + " (Rate limited); sending it again");
+  trace("navigate.resend", { refused: refused.length });
+  return scroll === null ? { hash: "", restore: null } : { hash: scroll.hash, restore: scroll.restore };
 }
 
 // Called after every applied (not held) model_sync, patch or ack.
@@ -2484,7 +3149,7 @@ function handleServerNavigate(path, replace) {
   // first "#" starts it) and the client scrolls to the fragment once the
   // page is rendered.
   const hashAt = path.indexOf("#");
-  sendNavigate(hashAt < 0 ? path : path.slice(0, hashAt), hashAt < 0 ? "" : location.hash, null);
+  sendNavigate(hashAt < 0 ? path : path.slice(0, hashAt), hashAt < 0 ? "" : location.hash, null, null);
 }
 
 // Hard navigation: a full page load, e.g. to receive Set-Cookie headers.
@@ -2569,6 +3234,10 @@ function setupNavigation() {
       return;
     }
     e.preventDefault();
+    if (isAway(shownConnection) && isOnlineOnly(a)) {
+      refuseOnlineOnly("navigate", a);
+      return;
+    }
     if (path === currentPath()) return;
     leaveRoute(path);
     saveScroll("navigate");
@@ -2576,7 +3245,7 @@ function setupNavigation() {
     // server is told only the path, which is what it routes on.
     history.pushState(null, "", path + url.hash);
     routePath = path;
-    sendNavigate(path, url.hash, null);
+    sendNavigate(path, url.hash, null, a);
   });
   // Back and forward. Moving between fragments of the same page fires
   // popstate too, and is not a navigation: LiveView's popstate handler
@@ -2598,7 +3267,7 @@ function setupNavigation() {
     routePath = path;
     // The page is replaced when it renders, and then scrolled to where the
     // entry was (resolveNavigations).
-    sendNavigate(path, location.hash, restore);
+    sendNavigate(path, location.hash, restore, null);
   });
 }
 
@@ -2613,7 +3282,7 @@ function setupNavigation() {
 // control shadows. Bound once at boot, when the DOM's classes exist.
 let nodeTypeGet, tagNameGet, attributesGet, firstChildGet, nextSiblingGet, parentNodeGet;
 let getAttributeFn, hasAttributeFn, setAttributeFn, removeAttributeFn;
-let insertBeforeFn, removeChildFn, cloneNodeFn, querySelectorAllFn;
+let insertBeforeFn, removeChildFn, cloneNodeFn, querySelectorAllFn, dispatchEventFn;
 
 function bindDomReads() {
   const getter = (name) => {
@@ -2644,6 +3313,7 @@ function bindDomReads() {
   removeChildFn = method("removeChild");
   cloneNodeFn = method("cloneNode");
   querySelectorAllFn = method("querySelectorAll");
+  dispatchEventFn = method("dispatchEvent");
 }
 
 const nodeTypeOf = (node) => nodeTypeGet.call(node);
@@ -3309,7 +3979,7 @@ function hookWatchSet(node) {
 }
 
 function shouldIncludeHookAttr(name, watchedAttrs) {
-  if (name === "data-brazier-preserve-children") return false;
+  if (name === "data-brazier-preserve-children" || name === "data-brazier-loading") return false;
   if (!watchedAttrs) return true;
   return name === "data-brazier-hook" || name === "data-brazier-hook-watch" || watchedAttrs.has(name);
 }

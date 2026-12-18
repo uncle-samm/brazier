@@ -323,8 +323,10 @@ drain:
 1. The acceptors stop and the listen socket is closed, so no new connection
    is accepted and the port is free for the next instance at once.
 2. Every open connection is told to finish. A WebSocket is closed with
-   **1001** `server shutting down` (the browser reconnects with backoff to
-   the next instance). An HTTP request in progress completes and its
+   **1001** `server shutting down` (the browser tries the next instance
+   within half a second, then less and less often, at least every 5 seconds;
+   the page shows nothing for the first 700 ms, see
+   [LOADING.md](LOADING.md#settings)). An HTTP request in progress completes and its
    response carries `Connection: close`. An idle keep-alive connection is
    closed.
 3. Connections still open after the drain timeout are killed, with one

@@ -188,6 +188,10 @@ pub type RuntimeMessage(msg) {
   ClientNavigated(conn_id: transport.ConnectionId, path: String, clock: Int)
   /// Client requested a full model sync without a remount.
   ClientSyncRequested(conn_id: transport.ConnectionId)
+  /// Sent after the `ClientSyncRequested` of a request that carried `clock`:
+  /// tell the connection that everything it wrote up to there is settled
+  /// (`transport.ServerSynced`).
+  ClientSyncAnswered(conn_id: transport.ConnectionId, clock: Int)
   /// Set the listener subject for dynamic subscription management.
   SetListenerSubject(
     listener: Subject(ListenerCommand),
@@ -1166,6 +1170,26 @@ fn handle_message(
             "Client requested full model sync: " <> conn_id,
           )
           actor.continue(resync(state, conn_id, "client_request_sync"))
+        }
+      }
+
+    ClientSyncAnswered(conn_id, clock) ->
+      case set.contains(state.joined, conn_id) {
+        // The request before it was refused and logged.
+        False -> actor.continue(state)
+        True -> {
+          log.debug(
+            "brazier.runtime",
+            "Sync answered for "
+              <> conn_id
+              <> " up to clock "
+              <> int.to_string(clock),
+          )
+          actor.continue(
+            send_to_targets(state, [conn_id], fn(_conn_id) {
+              transport.SendSynced(clock: clock)
+            }),
+          )
         }
       }
 
@@ -3989,8 +4013,18 @@ fn forward_client_message(
         runtime_subject,
         ClientNavigated(conn_id: conn_id, path: path, clock: clock),
       )
-    transport.ClientRequestSync ->
+    transport.ClientRequestSync(clock) -> {
       process.send(runtime_subject, ClientSyncRequested(conn_id: conn_id))
+      // After the request, so the answer follows its model_sync.
+      case clock > 0 {
+        True ->
+          process.send(
+            runtime_subject,
+            ClientSyncAnswered(conn_id: conn_id, clock: clock),
+          )
+        False -> Nil
+      }
+    }
     transport.ClientEventBatch(events) -> {
       let #(event_tuples, nested) =
         list.fold(list.reverse(events), #([], 0), fn(acc, evt) {

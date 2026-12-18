@@ -301,7 +301,8 @@ and the reason `init refused`. The reason you pass is logged (an error for a
 5xx status, a warning for a 4xx one) and never sent to the browser. The
 browser reloads the page on a 4xx refusal (4400 to 4499; at most 3 times
 within 60 seconds, then it shows an error state) and reconnects with backoff
-on other codes, a 5xx refusal included.
+on other codes, a 5xx refusal included. What the page shows meanwhile, and how
+to style it, is in [LOADING.md](LOADING.md).
 
 A crash in `init` is not a refusal: the HTML render answers 500 and the
 WebSocket closes with 1011 `startup failure`.
@@ -977,9 +978,10 @@ version control.
 Client code is what `view`, a Local layer and a `simple` app's `update`
 reach, and the types they use, `Msg` and the Model included. It may use any
 package that compiles to JavaScript, but only these Brazier modules:
-`brazier/attribute`, `brazier/element`, `brazier/event`, `brazier/html`,
-`brazier/local`, `brazier/log`, `brazier/notification`, `brazier/presence/sync`
-and `brazier/svg`. Anything else (a store, an effect, the tracker) is a build
+`brazier/async`, `brazier/attribute`, `brazier/element`, `brazier/event`,
+`brazier/html`, `brazier/local`, `brazier/log`, `brazier/notification`,
+`brazier/presence/sync`, `brazier/svg`, `brazier/web_push/device` and the view
+half of `brazier/stream`. Anything else (a store, an effect, the tracker) is a build
 error that names the file and line.
 
 On any failure it prints the reason (file and location for parse errors, type

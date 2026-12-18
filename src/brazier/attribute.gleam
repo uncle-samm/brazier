@@ -39,9 +39,13 @@ pub fn from_attr(attr: render.Attr(msg)) -> Attribute(msg) {
 ///   render sets (`data-brazier-key` for `element.keyed`,
 ///   `data-brazier-stream` for `brazier/stream.render`,
 ///   `data-brazier-on-*` for `brazier/event`, and the others the client
-///   uses). Four are app API and allowed: `data-brazier-hook` (`hook`),
+///   uses). These are app API and allowed: `data-brazier-hook` (`hook`),
 ///   `data-brazier-hook-watch` (`watch`),
-///   `data-brazier-preserve-children` (`ignore_updates`) and
+///   `data-brazier-preserve-children` (`ignore_updates`),
+///   `data-brazier-ignore-attributes` (`ignore_attributes`),
+///   `data-brazier-online-only` (`online_only`),
+///   `data-brazier-disable-while-loading` (`disable_while_loading`),
+///   `data-brazier-loading-text` (`loading_text`) and
 ///   `data-brazier-external` (a link the client does not navigate);
 /// - `attributeName` with a value containing `href` (`href`,
 ///   `xlink:href`): an SVG `<animate>` or `<set>` targeting a link's URL
@@ -59,7 +63,7 @@ pub fn attribute(name: String, value: String) -> Attribute(msg) {
   // animation of `href` or a name that could break out of the tag is a bug
   // in the view, so it crashes rather than rendering.
   let assert True = render.is_allowed_attribute(name, value)
-    as "brazier/attribute.attribute: attribute refused by the name policy (on*, srcdoc, data-brazier-* other than -hook, -hook-watch, -preserve-children and -external, attributeName=href, or characters outside a-z A-Z 0-9 - _ : .)"
+    as "brazier/attribute.attribute: attribute refused by the name policy (on*, srcdoc, data-brazier-* other than -hook, -hook-watch, -preserve-children, -ignore-attributes, -external, -online-only, -disable-while-loading and -loading-text, attributeName=href, or characters outside a-z A-Z 0-9 - _ : .)"
   case url.check(name, value) {
     Ok(value) -> Attribute(render.Attribute(name, value))
     Error(blocked) -> {
@@ -106,7 +110,7 @@ pub fn boolean(name: String, on: Bool) -> Attribute(msg) {
   // is checked when `on` is false too, so the bug does not wait for the
   // model to turn the attribute on.
   let assert True = render.is_allowed_attribute(name, "")
-    as "brazier/attribute.boolean: attribute refused by the name policy (on*, srcdoc, data-brazier-* other than -hook, -hook-watch, -preserve-children and -external, or characters outside a-z A-Z 0-9 - _ : .)"
+    as "brazier/attribute.boolean: attribute refused by the name policy (on*, srcdoc, data-brazier-* other than -hook, -hook-watch, -preserve-children, -ignore-attributes, -external, -online-only, -disable-while-loading and -loading-text, or characters outside a-z A-Z 0-9 - _ : .)"
   case on {
     True -> attribute(name, "")
     False -> none()
@@ -377,6 +381,42 @@ pub fn hook(name: String) -> Attribute(msg) {
 /// when the element's children are ignored.
 pub fn watch(attributes: List(String)) -> Attribute(msg) {
   attribute("data-brazier-hook-watch", string.join(attributes, ","))
+}
+
+// --- Loading and connection ---
+
+/// Never send this element's events late. While the page is disconnected
+/// the browser refuses them, marks the element `aria-disabled="true"`, and
+/// dispatches `brazier:refused` on it; an event that was waiting when the
+/// page turned out to be disconnected is dropped, not sent later.
+///
+/// Without it an event made while disconnected waits and is sent, in order,
+/// once the connection is back. That is right for typing or a toggle, and
+/// wrong for "Delete" or "Stop", which must not happen minutes after the
+/// click. It covers every event on the element and inside it, so it can go
+/// on a whole toolbar or form. See docs/LOADING.md.
+pub fn online_only() -> Attribute(msg) {
+  attribute("data-brazier-online-only", "")
+}
+
+/// Ignore more clicks or submits on this element until the server has
+/// answered the last one. The browser marks it `aria-disabled="true"` while
+/// it waits and keeps its focus, which the `disabled` attribute would lose.
+///
+/// The browser marks every element with a click, double click, submit or
+/// change on its way as `data-brazier-loading` and `aria-busy="true"`
+/// without this; this adds that it cannot be pressed twice.
+pub fn disable_while_loading() -> Attribute(msg) {
+  attribute("data-brazier-disable-while-loading", "")
+}
+
+/// Show `text` in place of this element's content while its event is on its
+/// way to the server and back, once that takes long enough to notice. For a
+/// button: on a form, put it on the submit button. The browser refuses it
+/// on a form, an input, a select or a textarea, whose content is not a
+/// label. LiveView's `phx-disable-with`.
+pub fn loading_text(text: String) -> Attribute(msg) {
+  attribute("data-brazier-loading-text", text)
 }
 
 fn int_to_string(value: Int) -> String {

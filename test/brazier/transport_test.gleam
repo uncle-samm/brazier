@@ -437,9 +437,16 @@ pub fn decode_client_event_batch_empty_test() {
 }
 
 pub fn decode_client_request_sync_test() {
-  let raw = "{\"type\":\"request_sync\"}"
-  let assert Ok(transport.ClientRequestSync) =
+  let raw = "{\"type\":\"request_sync\",\"clock\":7}"
+  let assert Ok(transport.ClientRequestSync(clock: 7)) =
     transport.decode_client_message(raw)
+  let assert Ok(transport.ClientRequestSync(clock: 0)) =
+    transport.decode_client_message("{\"type\":\"request_sync\"}")
+}
+
+pub fn encode_synced_test() {
+  assert transport.encode_server_message(transport.ServerSynced(clock: 7))
+    == "{\"type\":\"synced\",\"clock\":7}"
 }
 
 // --- Round-trip test ---
