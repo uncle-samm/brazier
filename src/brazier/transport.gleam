@@ -90,7 +90,10 @@ pub type ClientMessage {
   /// URL's fragment then). Absent on the wire is 0, as for an event.
   ClientNavigate(path: String, clock: Int)
   /// Client requests a full authoritative model sync without remounting HTML.
-  ClientRequestSync
+  /// `clock` is the last one the client wrote before the request. Once the
+  /// `model_sync` is sent, the server repeats it (`ServerSynced`). Absent on
+  /// the wire is 0, which is not repeated.
+  ClientRequestSync(clock: Int)
   /// Batch of events: LOCAL events replayed + MODEL event at the end.
   /// Sent when a MODEL event fires after LOCAL events accumulated state.
   ClientEventBatch(events: List(ClientMessage))
@@ -159,6 +162,10 @@ pub type ServerMessage {
   /// The document title for the session's state: sent on every join and
   /// whenever an update changes it. The client sets `document.title`.
   ServerTitle(title: String)
+  /// The `request_sync` that carried `clock` is answered: the `model_sync`
+  /// sent before this covers every message the client wrote up to `clock`,
+  /// those the server refused included, which no `ack_clock` covers.
+  ServerSynced(clock: Int)
 }
 
 /// Internal messages that the connection process can receive.
@@ -193,6 +200,8 @@ pub type InternalMessage {
   SendHardNavigate(path: String)
   /// Send the document title to the client.
   SendTitle(title: String)
+  /// Say that a `request_sync` is answered; see `ServerSynced`.
+  SendSynced(clock: Int)
   /// Close the connection because the server has detected sustained pressure.
   CloseForBackpressure(reason: String)
   // --- TCP/WebSocket events (internal to transport layer) ---
@@ -887,6 +896,12 @@ pub fn encode_server_message_tree(msg: ServerMessage) -> StringTree {
       |> json.to_string_tree
     ServerReload ->
       json.object([#("type", json.string("reload"))]) |> json.to_string_tree
+    ServerSynced(clock) ->
+      json.object([
+        #("type", json.string("synced")),
+        #("clock", json.int(clock)),
+      ])
+      |> json.to_string_tree
     ServerTitle(title) ->
       json.object([
         #("type", json.string("title")),
@@ -1006,7 +1021,10 @@ fn client_frame_decoder() -> decode.Decoder(ClientFrame) {
       use clock <- decode.optional_field("clock", 0, decode.int)
       decode.success(#(ClientNavigate(path: path, clock: clock), no_page_build))
     }
-    "request_sync" -> decode.success(#(ClientRequestSync, no_page_build))
+    "request_sync" -> {
+      use clock <- decode.optional_field("clock", 0, decode.int)
+      decode.success(#(ClientRequestSync(clock: clock), no_page_build))
+    }
     "event_batch" -> {
       // Decode array of events — each follows the "event" format
       let event_decoder = {
@@ -1223,7 +1241,7 @@ pub fn get_client_message_type(msg: ClientMessage) -> String {
     ClientHeartbeat -> "heartbeat"
     ClientJoin(..) -> "join"
     ClientNavigate(path: path, ..) -> "navigate:" <> log_path.describe(path)
-    ClientRequestSync -> "request_sync"
+    ClientRequestSync(..) -> "request_sync"
     ClientEventBatch(..) -> "event_batch"
   }
 }
@@ -2368,6 +2386,7 @@ fn handle_runtime_message(
         SendHardNavigate(path) ->
           send_or_stop(state, ServerHardNavigate(path: path))
         SendTitle(title) -> send_or_stop(state, ServerTitle(title: title))
+        SendSynced(clock) -> send_or_stop(state, ServerSynced(clock: clock))
         CloseForBackpressure(reason) -> {
           log.warning(
             "brazier.transport",

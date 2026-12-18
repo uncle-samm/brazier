@@ -17,6 +17,7 @@ checks.
 | `examples/route_server_workspace` | Explicit route mini-apps with route-local private `Server` state |
 | `examples/auth_workspace` | API login/logout, HttpOnly auth cookie, a per-browser login CSRF cookie, CSRF-checked API writes (`auth.protect_api_with_csrf`), `ws_auth` with `auth.allow_guests_ws`, `init` through `auth.init_from_session`, a role-gated route, route-aware SSR, and server-private session state |
 | `examples/timeline` | A `brazier/stream` (see [STREAMS.md](STREAMS.md)): append, prepend, update in place, move, delete, a `KeepLast` limit and a reset, with node identity, focus, item handlers, an item hook, the reconnect reconcile, a stream fault and pre-hydration replay checked in the browser |
+| `examples/loading` | What a page shows while it waits ([LOADING.md](LOADING.md)): an event in flight, an `Async` value, a navigation, and a lost connection with an `online_only` element, read while the server's process is paused |
 
 ## Required Checks
 
@@ -76,7 +77,7 @@ BRAZIER_CDP_VIEWPORTS=desktop BRAZIER_CDP_PARALLEL=5 make browser-all-docker-sha
 ```
 
 By default the runner makes one shard per example: the total is the number
-of examples the harness selects (its `ALL_EXAMPLES`, 26 today), read from
+of examples the harness selects (its `ALL_EXAMPLES`, 27 today), read from
 the harness inside the image the shards run. `BRAZIER_CDP_TOTAL_SHARDS`
 sets a smaller total; a total above the example count is refused, since a
 shard past it would run no example and pass.

@@ -77,6 +77,10 @@ fn oracle_attribute_name(name: String) -> Bool {
       || lower == "data-brazier-hook-watch"
       || lower == "data-brazier-preserve-children"
       || lower == "data-brazier-external"
+      || lower == "data-brazier-ignore-attributes"
+      || lower == "data-brazier-online-only"
+      || lower == "data-brazier-disable-while-loading"
+      || lower == "data-brazier-loading-text"
     }
   }
 }

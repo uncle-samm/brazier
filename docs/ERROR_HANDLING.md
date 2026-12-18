@@ -32,7 +32,8 @@ The reason is logged, as an error for a 5xx status and as a warning for a 4xx
 one, and never sent to the browser. The browser reloads the page on 4400 to
 4499, at most 3 times per tab within 60 seconds (after that it shows an error
 state instead), and reconnects with backoff on any other close, 4500 to 4599
-and 1011 included. See
+and 1011 included. [LOADING.md](LOADING.md#connection-states) has the states the
+page shows meanwhile. See
 [WIRE_PROTOCOL.md](WIRE_PROTOCOL.md#client-connection-behaviour). A static error page (a refusal,
 an init crash, an unknown route, a missing bundle) opens no session, so it
 neither sets the `brazier_join_token` cookie nor replaces one that another tab

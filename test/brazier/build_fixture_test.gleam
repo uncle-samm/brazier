@@ -2,7 +2,7 @@
 ///
 /// The fixture app is a `full_application` with a local layer, server state
 /// holding a secret, a Model with Dict(String, _), Dict(Int, _), tuple,
-/// Option, List and nested-module union fields, a Msg constructor only the
+/// Option, List, Async and nested-module union fields, a Msg constructor only the
 /// server builds, and a stream its view renders and its update fills. It
 /// imports brazier under an alias and sits next to a
 /// decoy module whose `pub fn main` mentions `brazier.simple` without calling
@@ -150,6 +150,7 @@ const app_source =
   "//// The fixture app. This comment mentions pub type Model and
 //// brazier.simple(init, update, view); discovery and analysis read only code.
 import brazier as b
+import brazier/async.{type Async}
 import brazier/effect
 import brazier/element.{type Element}
 import brazier/event
@@ -181,6 +182,7 @@ pub type Model {
     note: Option(String),
     focused: Bool,
     kind: Kind,
+    report: Async(List(Kind), String),
   )
 }
 
@@ -244,6 +246,7 @@ pub fn init(_ctx: b.Context) -> Result(#(State, effect.Effect(Msg)), b.InitError
       note: option.None,
       focused: False,
       kind: kinds.Plain,
+      report: async.NotAsked,
     )
   Ok(#(State(model:, api_key:), effect.none()))
 }
@@ -304,6 +307,15 @@ pub fn view(model: Model, draft: Draft) -> Element(Msg) {
     })]),
     html.ul([], list.map(model.tags, fn(tag) { html.li([], [html.text(tag)]) })),
     html.p([], [html.text(kinds.describe(model.kind))]),
+    async.view(
+      model.report,
+      not_asked: fn() { html.text(\"no report\") },
+      loading: fn() { html.text(\"loading\") },
+      failed: html.text,
+      ready: fn(parts, _refreshing) {
+        html.p([], list.map(parts, fn(part) { html.text(kinds.describe(part)) }))
+      },
+    ),
     html.p([], [html.text(case model.focused {
       True -> \"focused\"
       False -> \"blurred\"
@@ -377,6 +389,7 @@ pub fn main() {
 const roundtrip_source =
   "//// Run by the build fixture test: server encode, node decode, render and
 //// encode with the client bundle's code, server decode.
+import brazier/async
 import brazier/build/files
 import brazier/build/program
 import brazier/element
@@ -388,6 +401,7 @@ import gleam/dict
 import gleam/dynamic/decode
 import gleam/io
 import gleam/json
+import gleam/list
 import gleam/option
 import gleam/string
 
@@ -415,6 +429,7 @@ pub fn main() -> Nil {
       note: option.Some(tricky),
       focused: True,
       kind: kinds.Fancy(level: -1),
+      report: async.Refreshing([kinds.Fancy(level: 9), kinds.Plain]),
     )
   // The same model built in another order, and a different one.
   let reordered =
@@ -514,6 +529,25 @@ pub fn main() -> Nil {
   let assert Ok(decoded_empty) =
     brazier_codec.decode_model(brazier_codec.encode_model(empty))
   let assert True = decoded_empty == empty
+  // Every state of the Async field, and a tag it does not have.
+  let states = [
+    async.NotAsked,
+    async.Loading,
+    async.Ready([kinds.Fancy(level: 2)]),
+    async.Failed(tricky),
+  ]
+  list.each(states, fn(report) {
+    let state = Model(..model, report:)
+    let assert Ok(decoded) =
+      brazier_codec.decode_model(brazier_codec.encode_model(state))
+    let assert True = decoded == state
+  })
+  let assert Error(bad_report) =
+    brazier_codec.encode_model(model)
+    |> string.replace(\"\\\"Refreshing\\\"\", \"\\\"Nope\\\"\")
+    |> brazier_codec.decode_model
+  let assert True = string.contains(bad_report, \"brazier/async.Async\")
+  let assert True = string.contains(bad_report, \"report\")
   io.println(\"ROUNDTRIP OK\")
 }
 "

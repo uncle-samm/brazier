@@ -39,6 +39,7 @@
 /// `rest_for_one` supervision.
 import brazier/cluster
 import brazier/config as brazier_config
+import brazier/connection
 import brazier/effect.{type Effect}
 import brazier/element.{type Element}
 import brazier/error
@@ -127,6 +128,8 @@ pub type AppConfig(state, msg) {
     ws_auth: Option(fn(Request(Connection)) -> Result(Nil, String)),
     /// Enable framework-owned client tracing.
     dev_mode: Bool,
+    /// How the browser keeps its connection (`brazier.connection`).
+    connection: connection.Config,
     /// PubSub configuration (partitions, pool size, limits).
     pubsub: pubsub.PubSubConfig,
     /// Cluster membership, when the node joins a cluster.
@@ -181,6 +184,10 @@ pub fn start(config: AppConfig(state, msg)) -> Result(App, error.BrazierError) {
   // A weak secret makes every signed join token forgeable: refuse to start.
   use _ <- result.try(brazier_config.validate_secret_key(config.secret_key))
   use Nil <- result.try(start_telemetry())
+  use Nil <- result.try(check_connection(
+    config.connection,
+    config.security_limits,
+  ))
   use config <- result.try(apply_shutdown_timeout(config))
   use Nil <- result.try(
     pubsub.start_with(config.pubsub)
@@ -250,6 +257,24 @@ type PreparedSupervised(state, msg) {
   )
 }
 
+/// Refuse connection settings the browser could not run with
+/// (`connection.validate`).
+@internal
+pub fn check_connection(
+  config: connection.Config,
+  limits: transport.SecurityLimits,
+) -> Result(Nil, error.BrazierError) {
+  case
+    connection.validate(config, ws_idle_timeout_ms: limits.ws_idle_timeout_ms)
+  {
+    Ok(Nil) -> Ok(Nil)
+    Error(reason) -> {
+      log.error("brazier.application", reason)
+      Error(error.ConfigError(reason:))
+    }
+  }
+}
+
 fn prepare_supervised(
   config: AppConfig(state, msg),
 ) -> Result(PreparedSupervised(state, msg), error.BrazierError) {
@@ -260,6 +285,10 @@ fn prepare_supervised(
     brazier_config.framework_env_vars,
   ))
   use _ <- result.try(brazier_config.validate_secret_key(config.secret_key))
+  use Nil <- result.try(check_connection(
+    config.connection,
+    config.security_limits,
+  ))
   use config <- result.try(apply_shutdown_timeout(config))
   use pubsub_child <- result.try(
     pubsub.supervised(config.pubsub)
@@ -826,6 +855,7 @@ fn transport_config(
       secret_key: config.secret_key,
       head_html: config.head_html,
       dev_mode: config.dev_mode,
+      connection: config.connection,
       recovery_encoder: case config.restore_model {
         Some(_) -> Some(config.encode_model)
         None -> None

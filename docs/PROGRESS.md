@@ -10,7 +10,7 @@
 
 ## Current Status
 
-**Active Milestone:** 121 — Logs a log store can filter (branch `claude/project-thread-m7gg3t`); 120 (What Modorra's UI found) released as 0.2.1
+**Active Milestone:** 122 — Loading, in-flight and connection states (branch `feat/loading-and-connection-states`); 121 (Logs a log store can filter) merged; 120 (What Modorra's UI found) released as 0.2.1
 **Last Completed:** 117 — Full Review Remediation (merged into main 2026-11-05)
 **Build Status:** GREEN (zero errors, zero warnings) on Gleam 1.19.2
 **Test Status:** GREEN (2496 tests passed, 0 failures; CDP 1033/1033 desktop, 1044/1044 mobile)
@@ -1065,6 +1065,43 @@
 - [x] Brazier's Erlang lines carried `domain => [brazier]`, which OTP's default handler drops (its `filter_default` is `stop`; only no domain or `[otp]` pass), so none of them ever printed; routing the Gleam lines the same way made every app silent in CI's browser runs. No domain now; `log_context_test` runs Brazier's lines through the default handler's filters.
 - [x] Version 0.2.2 (an addition and a fix).
 - [ ] The app's own fields (Modorra's UI: the signed-in user) and a JSON handler: in the app, which owns its format.
+
+### Milestone 122: Loading, in-flight and connection states 🚧
+> Branch `feat/loading-and-connection-states`. A page waits for an answer, for
+> work, for another page or for a lost connection. Each is now shown by the
+> client or typed in the Model, so an app does not have to build it
+> ([LOADING.md](LOADING.md)).
+
+- [x] **Connection lifecycle**: `data-brazier-connection` on `<html>` and
+  `brazier:connection`, shown after a quiet period of 700 ms. Quick reconnect
+  after a lost network or server, the old pace after a refusal and in a hidden
+  tab. Connect timeout, heartbeat deadline, and a probe when a silent page is
+  used again. `brazier.connection` sets the numbers and `start` checks them.
+- [x] **In flight**: an event's element is marked until `ack_clock` covers that
+  event's clock. Marks are lifted before a morph and put back after it, so the
+  view's own `aria-busy` or text is what comes back.
+- [x] **Online-only**: refused while the page shows the loss, dropped when the
+  quiet period ends first, never sent late.
+- [x] **Navigation**: `data-brazier-navigating` until the route is rendered.
+- [x] **`brazier/async`** with its codec, and lint rule 11
+  (`async-state-hidden`).
+- [x] **Tests**: 39 new client scenarios (148), `async_test`,
+  `connection_test` (its defaults are compared with the client's),
+  `examples/loading` in the browser suite.
+- Found by the browser suite: a socket the client closes over a dead network
+  stays in `CLOSING` and nothing noticed. The heartbeat's deadline now runs for
+  it too.
+- Found by a cross-family review: an answer to an older `request_sync` could
+  end the wait of a newer event. Which request a `model_sync` answers cannot
+  be told on the client, so the server now says it (`synced`).
+- The suite pauses the server's process (`pause_server`) to read what a page
+  shows while it waits. A paused server answers no close handshake, so the
+  reconnect check drops the socket with `brazierClient.reconnect()`. A
+  server can answer one more request just after `SIGSTOP` (4 of 60 tries on a
+  busy host), so `pause_server` waits until `ps` says the group has stopped.
+- `navigator.onLine` can be false in a browser that is connected (one behind a
+  bridge). It only chooses between the words `offline` and `reconnecting`; it
+  never stops a try.
 
 ### Client events
 

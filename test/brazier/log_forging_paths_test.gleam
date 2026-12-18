@@ -10,6 +10,7 @@
 //// never reaches the log, raw or quoted.
 
 import brazier/cluster/log_capture as node_log
+import brazier/connection
 import brazier/effect
 import brazier/error
 import brazier/html
@@ -491,6 +492,7 @@ fn ssr_config(
     secret_key: "log-forging-paths-test-secret-key-0123456789",
     head_html: None,
     dev_mode: False,
+    connection: connection.default_config(),
     recovery_encoder: None,
     stream_limits: stream_window.default_limits(),
     stream_names: [],

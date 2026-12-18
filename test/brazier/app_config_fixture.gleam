@@ -2,6 +2,7 @@
 //// real server. Override fields with a record update.
 
 import brazier/application
+import brazier/connection
 import brazier/effect.{type Effect}
 import brazier/element.{type Element}
 import brazier/error
@@ -44,6 +45,7 @@ pub fn new(
     api_handler: option.None,
     ws_auth: option.None,
     dev_mode: False,
+    connection: connection.default_config(),
     pubsub: pubsub.default_config(),
     cluster: option.None,
     presence: option.None,

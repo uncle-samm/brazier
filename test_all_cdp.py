@@ -110,6 +110,7 @@ ALL_EXAMPLES = [
     "auth_workspace",
     "timeline",
     "rows",
+    "loading",
 ]
 
 CDP_PORT = int(os.environ.get("CDP_PORT", "9223"))
@@ -148,6 +149,7 @@ CANONICAL_EXAMPLES = {
     "route_server_workspace",
     "auth_workspace",
     "timeline",
+    "loading",
 }
 CONTRACT_REPORTS = {}
 # Examples whose view has no event handlers: the browser sends no messages.
@@ -988,6 +990,8 @@ def read_server_output(proc, output, started, name):
 
 def kill_server_group(proc):
     try:
+        # A paused group keeps a SIGTERM waiting until it goes on.
+        os.killpg(os.getpgid(proc.pid), signal.SIGCONT)
         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -995,6 +999,24 @@ def kill_server_group(proc):
         proc.wait(timeout=5)
     except ProcessLookupError:
         vlog(f"Server group {proc.pid} already gone")
+
+def pause_server(paused):
+    """Stop the server's process group where it is, or let it go on: a
+    server that is there and silent, so what the page shows while it waits
+    can be read without racing the answer. The signal returns before every
+    thread has stopped, and a busy machine's server can answer one more
+    request until then, so a pause waits for `ps` to say so."""
+    group = os.getpgid(server_proc.pid)
+    os.killpg(group, signal.SIGSTOP if paused else signal.SIGCONT)
+    deadline = time.time() + WAIT_SECONDS
+    while paused:
+        listed = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], stdout=subprocess.PIPE, text=True, check=True).stdout
+        states = [row.split()[1] for row in listed.splitlines() if row.split()[0] == str(group)]
+        if states and all(state.startswith("T") for state in states):
+            return
+        if time.time() >= deadline:
+            raise RuntimeError(f"The server's process group {group} did not stop: {states}")
+        time.sleep(0.01)
 
 def report_server_failure(name, why):
     print(f"  * {name}: {why}. Last {SERVER_LOG_LINES} lines of its output:")
@@ -2894,6 +2916,131 @@ if start_example("rows"):
         write_rows_bench_report(metrics)
     check(rows_label(10) == f"label 10 round {1 + ROWS_WARMUP + ROWS_TIMED}", f"{label}: the last round's labels are on the page ({rows_label(10)})")
     check(count_js('window.__cdpRows.filter(function(li){ return !li.isConnected; }).length') == 0, f"{label}: every row kept its node through every round")
+    check(errors() == "0", f"Zero errors ({error_list()})")
+stop_server(); print()
+
+# == 24. Loading (connection, in-flight, navigation and Async states) ==
+# The server's process group is paused (SIGSTOP) while a state is read, so
+# nothing here races an answer, and resumed to see the state end.
+LOADING_STATE_JS = (
+    "JSON.stringify((function(){"
+    " var root = document.documentElement;"
+    " function marks(sel){ var el = document.querySelector(sel); return el && {"
+    '  loading: el.getAttribute("data-brazier-loading"), busy: el.getAttribute("aria-busy"),'
+    '  disabled: el.getAttribute("aria-disabled"), text: el.textContent}; }'
+    ' return {connection: root.getAttribute("data-brazier-connection"),'
+    '  pending: root.getAttribute("data-brazier-pending"),'
+    '  navigating: root.hasAttribute("data-brazier-navigating"),'
+    '  add: marks("#add"), save: marks("#save"), remove: marks("#delete")};'
+    "})())"
+)
+LOADING_IDLE = {"loading": None, "busy": None, "disabled": None}
+
+def loading_state():
+    return json.loads(evl(LOADING_STATE_JS))
+
+def loading_text_of(testid):
+    return evl(f'document.querySelector("[data-testid={testid}]")?.textContent || ""')
+
+def loading_connection_is(state):
+    return f'document.documentElement.getAttribute("data-brazier-connection") === {json.dumps(state)}'
+
+print("-- 24: Loading --")
+if start_example("loading"):
+    install_dom_monitor()
+    navigate("/")
+    reset_dom_monitor()
+    state = loading_state()
+    check(state["connection"] == "connected", f"Loading: the joined page is connected ({state})")
+    check(state["pending"] is None and not state["navigating"], f"Loading: nothing is on its way ({state})")
+
+    label = "Loading in flight"
+    clear_cdp_events()
+    pause_server(True)
+    click("#save")
+    # The second click comes before the server has answered the first.
+    click("#save")
+    expect_js('document.querySelector("#save").textContent === "Saving…"', f"{label}: the button says what it is doing")
+    state = loading_state()
+    check(state["save"] == {"loading": "click", "busy": "true", "disabled": "true", "text": "Saving…"}, f"{label}: the clicked button is marked ({state['save']})")
+    check(state["add"] == {**LOADING_IDLE, "text": "Add one"}, f"{label}: no other button is ({state['add']})")
+    check(state["pending"] == "1", f"{label}: one event is on its way ({state['pending']})")
+    check(state["connection"] == "connected", f"{label}: a slow answer is not a lost connection ({state['connection']})")
+    pause_server(False)
+    expect(lambda: loading_text_of("saves") == "Saves: 1", f"{label}: the save is done once ({loading_text_of('saves')})")
+    state = loading_state()
+    check(state["save"] == {**LOADING_IDLE, "text": "Save"}, f"{label}: the answer clears the marks ({state['save']})")
+    check(state["pending"] is None, f"{label}: nothing is on its way any more ({state['pending']})")
+    check_model_ws_update(label, events=1)
+
+    label = "Loading report"
+    click("#ask")
+    expect_text("Making the report…", f"{label}: the first load shows a status")
+    expect_text("Report 1: 3 items", f"{label}: the report arrives")
+    click("#ask")
+    expect_js(
+        'document.querySelector("#report [aria-busy=true]")?.textContent === "Report 1: 3 items"',
+        f"{label}: a refresh keeps the report on the page",
+    )
+    expect_js(
+        'document.querySelector("#report [aria-busy=false]")?.textContent === "Report 2: 3 items"',
+        f"{label}: the new report takes its place",
+    )
+    click("#ask-failing")
+    expect_js('document.querySelector("#report [role=alert]") !== null', f"{label}: a failure says why")
+
+    label = "Loading navigation"
+    pause_server(True)
+    click('a[href="/about"]')
+    expect_js('document.documentElement.hasAttribute("data-brazier-navigating")', f"{label}: the page says it is navigating")
+    check(evl('document.querySelector("h1").textContent') == "Loading", f"{label}: the old page stays until the new one is there")
+    pause_server(False)
+    expect_path_and_heading("/about", "About", f"{label}: the new page renders")
+    check(not loading_state()["navigating"], f"{label}: the new page ends it")
+    click('a[href="/"]')
+    expect_path_and_heading("/", "Loading", f"{label}: and back")
+    check(not loading_state()["navigating"], f"{label}: going back ends it too")
+
+    label = "Loading reconnect"
+    evl(
+        "(function(){ window.__cdpConnection = []; window.__cdpRefused = [];"
+        ' window.addEventListener("brazier:connection", function(e){ window.__cdpConnection.push(e.detail.state); });'
+        ' document.addEventListener("brazier:refused", function(e){ window.__cdpRefused.push(e.target.id); });'
+        ' return "listening"; })()'
+    )
+    # A loss shorter than the quiet period is not shown; a slow machine can
+    # take longer than that, but a loss is never an error.
+    force_socket_reconnect(f"{label}, short", "Items: 3")
+    shown = json.loads(evl("JSON.stringify(window.__cdpConnection)"))
+    check("error" not in shown, f"{label}: a short loss is no error ({shown})")
+
+    evl("window.__cdpConnection.length = 0")
+    pause_server(True)
+    # Drops the socket without a close handshake, which the paused server
+    # would not answer.
+    evl("window.brazierClient.reconnect()")
+    check(loading_state()["connection"] == "connected", f"{label}: the loss is not shown at once")
+    # A browser behind a bridge can say it is offline while it is connected.
+    away = "reconnecting" if js_true(evl("navigator.onLine")) else "offline"
+    expect_js(loading_connection_is(away), f"{label}: it is shown after the quiet period ({away})")
+    expect_js(f'getComputedStyle(document.querySelector(".connection.{away}")).display === "block"', f"{label}: CSS alone shows the bar")
+    expect_js('document.querySelector("#delete").getAttribute("aria-disabled") === "true"', f"{label}: the online-only button is disabled")
+    click("#delete")
+    click("#add")
+    click("#add")
+    check(evl("JSON.stringify(window.__cdpRefused)") == '["delete"]', f"{label}: the delete is refused ({evl('JSON.stringify(window.__cdpRefused)')})")
+    check(loading_text_of("items") == "Items: 3", f"{label}: nothing has happened yet ({loading_text_of('items')})")
+    pause_server(False)
+    reconnected = wait_for_js(loading_connection_is("connected"), timeout=3 * WAIT_SECONDS)
+    check(reconnected, f"{label}: the page is connected again ({loading_state()['connection']})")
+    expect(lambda: loading_text_of("items") == "Items: 5", f"{label}: the two waiting clicks are sent, the delete is not ({loading_text_of('items')})")
+    shown = json.loads(evl("JSON.stringify(window.__cdpConnection)"))
+    check(shown == [away, "connected"], f"{label}: the states are told once each ({shown})")
+    state = loading_state()
+    check(state["remove"] == {**LOADING_IDLE, "text": "Delete one"}, f"{label}: the online-only button works again ({state['remove']})")
+    expect(lambda: loading_state()["pending"] is None, f"{label}: nothing is left on its way")
+    click("#delete")
+    expect(lambda: loading_text_of("items") == "Items: 4", f"{label}: and deletes ({loading_text_of('items')})")
     check(errors() == "0", f"Zero errors ({error_list()})")
 stop_server(); print()
 

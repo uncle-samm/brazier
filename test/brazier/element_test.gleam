@@ -182,6 +182,35 @@ pub fn ignore_updates_hook_and_watch_render_test() {
     element.to_string(node)
 }
 
+pub fn loading_and_connection_attributes_render_test() {
+  let node =
+    html.button(
+      [
+        attribute.online_only(),
+        attribute.disable_while_loading(),
+        attribute.loading_text("Saving \"it\"…"),
+      ],
+      [],
+    )
+  let assert "<button data-brazier-online-only=\"\" data-brazier-disable-while-loading=\"\" data-brazier-loading-text=\"Saving &quot;it&quot;…\"></button>" =
+    element.to_string(node)
+}
+
+/// What the client sets on the page is not a view's to set.
+pub fn the_client_s_own_loading_names_are_refused_test() {
+  list.each(
+    [
+      "data-brazier-loading", "data-brazier-connection",
+      "data-brazier-connection-config", "data-brazier-pending",
+      "data-brazier-navigating",
+    ],
+    fn(name) {
+      let assert True = render.is_reserved_attribute_name(name)
+        as { name <> " is the client's" }
+    },
+  )
+}
+
 pub fn ignore_attributes_renders_lowercased_names_test() {
   let node =
     html.details(
@@ -616,6 +645,8 @@ pub fn app_api_brazier_names_are_allowed_test() {
   let names = [
     "data-brazier-hook", "data-brazier-hook-watch",
     "data-brazier-preserve-children", "data-brazier-external",
+    "data-brazier-ignore-attributes", "data-brazier-online-only",
+    "data-brazier-disable-while-loading", "data-brazier-loading-text",
     "Data-Brazier-Hook", "DATA-BRAZIER-EXTERNAL",
   ]
   list.each(names, fn(name) {

@@ -766,8 +766,9 @@ when the name is a literal (section 10).
 
 Correction (client-decode): the policy now reserves the whole
 `data-brazier-*` namespace (`render.is_reserved_attribute_name`), except
-the four names that are app API (`-hook`, `-hook-watch`,
-`-preserve-children`, `-external`; see `render.app_attributes`).
+the names that are app API (`-hook`, `-hook-watch`,
+`-preserve-children`, `-external` and the ones added since; see
+`render.app_attributes`).
 `data-brazier-stream` is one case of it. `data-brazier-key` is another: the
 render sets it as one of the element's own attributes for `element.keyed`
 and for an item's root, so an item root that sets it crashes the render
